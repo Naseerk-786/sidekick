@@ -1,0 +1,28 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.12",
+  "pythonPlatform": "Windows",
+  "typeCheckingMode": "basic",
+  "include": [
+    "agents",
+    "core",
+    "filesystem",
+    "integrations",
+    "memory",
+    "models",
+    "security",
+    "ui",
+    "watchers",
+    "tests",
+    "app.py"
+  ],
+  "exclude": [
+    ".venv",
+    "__pycache__",
+    ".test_workspaces",
+    "data"
+  ],
+  "reportMissingImports": "warning",
+  "reportMissingTypeStubs": "none"
+}

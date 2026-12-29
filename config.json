@@ -1,0 +1,136 @@
+{
+  "app_name": "Sidekick",
+  "version": "1.0.0-part4",
+  "allowed_roots": [
+    "D:\\"
+  ],
+  "blocked_write_roots": [
+    "C:\\"
+  ],
+  "search_roots": [
+    "D:\\",
+    "%USERPROFILE%\\Desktop",
+    "%USERPROFILE%\\Documents",
+    "%USERPROFILE%\\Downloads"
+  ],
+  "private_folders": [
+    "D:\\winterintern\\private"
+  ],
+  "executables": {
+    "antigravity": "%LOCALAPPDATA%\\Programs\\Antigravity IDE\\Antigravity IDE.exe",
+    "vscode": "code",
+    "terminal": "wt.exe"
+  },
+  "hotkeys": {
+    "toggle_drawer": "<ctrl>+<shift>+<space>",
+    "snap_help": "<ctrl>+<shift>+e",
+    "voice_ptt": "<alt>+<space>"
+  },
+  "ui": {
+    "drawer_width": 760,
+    "drawer_height": 620,
+    "auto_collapse": true,
+    "default_mode": "auto",
+    "default_interaction_mode": "text",
+    "ensure_mic_on_launch": true
+  },
+  "semantic_router": {
+    "enabled": true,
+    "direct_threshold": 0.72,
+    "ambiguous_threshold": 0.46,
+    "use_ollama_embeddings": false,
+    "ollama_url": "http://127.0.0.1:11434",
+    "embedding_model": "nomic-embed-text:latest",
+    "learned_phrases_path": "data/learned_phrases.json"
+  },
+  "part2_orchestrator": {
+    "enabled": true,
+    "ollama_url": "http://127.0.0.1:11434",
+    "fast_local_model": "qwen3:4b",
+    "general_local_model": "qwen3:4b",
+    "coder_local_model": "qwen2.5-coder:3b",
+    "vision_local_model": "qwen2.5vl:3b",
+    "cloud_provider": "gemini",
+    "cloud_model": "gemini-3.5-flash-lite",
+    "request_timeout_sec": 30.0,
+    "keep_alive": "2m"
+  },
+  "part3_visual": {
+    "visual_kb_dir": "data/visual_kb",
+    "use_siglip": false,
+    "siglip_model": "google/siglip-base-patch16-384",
+    "watch_interval_sec": 2.5,
+    "max_edge_px": 1280,
+    "clipboard_poll_interval_sec": 1.5
+  },
+  "part4_voice_afk": {
+    "whisper_model": "tiny.en",
+    "whisper_compute_type": "int8",
+    "ptt_max_seconds": 12.0,
+    "ptt_silence_seconds": 1.6,
+    "ptt_sample_rate": 16000,
+    "wake_word_model": "hey_sidekick",
+    "wake_word_model_path": "",
+    "wake_word_phrase": "hey sidekick",
+    "wake_word_threshold": 0.55,
+    "voice_reply_enabled": true,
+    "webhook_enabled": true,
+    "webhook_host": "127.0.0.1",
+    "webhook_port": 8765,
+    "notifications_store_path": "data/notifications.jsonl",
+    "discord_enabled": false,
+    "discord_channel_ids": [],
+    "idle_poll_interval_sec": 5.0
+  },
+  "gmail": {
+    "credentials_path": "%LOCALAPPDATA%\\Sidekick\\secrets\\credentials.json",
+    "fallback_credentials_dir": "%LOCALAPPDATA%\\Sidekick\\credentials",
+    "scopes": [
+      "https://www.googleapis.com/auth/gmail.readonly"
+    ],
+    "keyring_service": "Sidekick.Gmail",
+    "keyring_account": "oauth_token_readonly",
+    "max_results_default": 10
+  },
+  "github": {
+    "gh_executable": "",
+    "default_repo": "",
+    "command_timeout_sec": 20.0,
+    "max_results_default": 15
+  },
+  "filesystem": {
+    "enabled": true,
+    "state_path": "data/fs_state.json",
+    "versions_dir": "data/fs_versions",
+    "backups_dir": "D:\\Sidekick Backups",
+    "approved_appdata_exceptions": [],
+    "authorized_network_roots": [],
+    "extra_blocked_paths": [],
+    "allow_dynamic_data_drives": true,
+    "max_search_results": 50,
+    "low_storage_warn_pct": 10.0
+  },
+  "enabled_plugins": {
+    "agents": {
+      "workspace": true,
+      "git_tools": true,
+      "ui_action": true,
+      "code_buddy": true,
+      "afk_digest": true,
+      "gmail": true,
+      "github": true,
+      "filesystem": true
+    },
+    "triggers": {
+      "hotkey": true,
+      "screen_watch": true,
+      "clipboard": true,
+      "voice_ptt": true,
+      "wake_word": true,
+      "idle_afk": true
+    }
+  },
+  "vram_min_free_gb": 2.5,
+  "afk_idle_seconds": 300,
+  "audit_log_path": "logs/actions.jsonl"
+}
