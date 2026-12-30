@@ -1036,4 +1036,180 @@ def test_two_modes_ui_direct_voice_echo_guard_and_ai_command_bridge(sandbox_work
         qt_app.processEvents()
 
 
+def test_animated_voice_orb_overlay_and_visual_kb_card_render_offscreen(sandbox_workspace: Path) -> None:
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from PIL import Image
+    from ui.cards import ActionConfirmationCard, VisualKBCard
+    from ui.voice_orb import AnimatedVoiceOrb, FloatingVoiceOverlay, VoiceModeStage
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1. AnimatedVoiceOrb renders across every state including audio-reactive speech waves
+    orb = AnimatedVoiceOrb(diameter=60)
+    for st, lvl in [("idle", 0.0), ("listening", 0.1), ("hearing_speech", 0.85), ("thinking", 0.0), ("speaking", 0.6), ("confirming", 0.3)]:
+        orb.set_state(st)
+        orb.set_audio_level(lvl)
+        pix = QPixmap(orb.size())
+        orb.render(pix)
+        assert not pix.isNull()
+    orb.stop_animation()
+
+    # 2. VoiceModeStage & FloatingVoiceOverlay show explicit Allow / Don't Allow controls
+    stage = VoiceModeStage()
+    stage.set_confirmation_prompt("Do you really want to allow creating folder demo?")
+    decisions: list[bool] = []
+    stage.decision_requested.connect(decisions.append)
+    stage._allow_btn.click()
+    assert decisions == [True]
+
+    overlay = FloatingVoiceOverlay()
+    overlay.set_confirmation("Allow access to private folder")
+    ov_pix = QPixmap(overlay.sizeHint())
+    overlay.render(ov_pix)
+    assert not ov_pix.isNull()
+    overlay.close()
+
+    # 3. ActionConfirmationCard has explicit Allow / Don't Allow buttons
+    prop = ActionProposal(kind="create_dir", target_path=str(sandbox_workspace / "x"), summary="Create folder x")
+    ac = ActionConfirmationCard(prop)
+    assert ac._confirm_btn.text() == "Allow"
+    assert ac._cancel_btn.text() == "Don't Allow"
+
+    # 4. VisualKBCard renders saved image thumbnail + match score
+    img_path = sandbox_workspace / "err_shot.png"
+    Image.new("RGB", (120, 80), color=(30, 40, 80)).save(img_path)
+    kb_card = VisualKBCard([
+        {"entry_id": "v1", "title": "CUDA OOM Traceback", "kind": "solved_error", "image_path": str(img_path), "score": 0.91, "solution": "Reduce batch_size to 16"}
+    ])
+    kb_pix = QPixmap(kb_card.sizeHint())
+    kb_card.render(kb_pix)
+    assert not kb_pix.isNull()
+    assert any(b.text() == "Explain Image" for b in kb_card.findChildren(QPushButton))
+
+
+def test_conversational_yes_no_level2_folder_approval_and_auto_collapse(sandbox_workspace: Path) -> None:
+    private_dir = sandbox_workspace / "private"
+    private_dir.mkdir()
+    (private_dir / "notes.txt").write_text("secret project notes", encoding="utf-8")
+
+    plugins = EnabledPluginsConfig()
+    plugins.agents["filesystem"] = True
+    config = SidekickConfig(
+        allowed_roots=[str(sandbox_workspace)],
+        search_roots=[str(sandbox_workspace)],
+        private_folders=[str(private_dir)],
+        audit_log_path=str(sandbox_workspace / "actions.jsonl"),
+        filesystem=FileSystemConfig(
+            state_path=str(sandbox_workspace / "fs_state.json"),
+            versions_dir=str(sandbox_workspace / "versions"),
+            backups_dir=str(sandbox_workspace / "backups"),
+            allow_dynamic_data_drives=False,
+        ),
+        part3_visual=Part3VisualConfig(visual_kb_dir=str(sandbox_workspace / "visual_kb")),
+        semantic_router=SemanticRouterConfig(learned_phrases_path=str(sandbox_workspace / "phrases.json")),
+        enabled_plugins=plugins,
+    )
+    reg, coord, _pol, _aud = build_application(config, event_bus=EventBus())
+    try:
+        # Level 2 sensitive folder asks explicit revert question with Allow / Don't Allow proposal
+        ask_resp = coord.handle(AgentEvent(trigger="voice", text=f'/fs ls "{private_dir}"'))
+        assert ask_resp.proposal is not None
+        assert ask_resp.proposal.kind == "fs_allow_folder_access"
+        assert "do you really want to allow" in ask_resp.message.lower()
+        assert ask_resp.metadata.get("spoken_confirm_prompt")
+
+        # Natural spoken "no, don't allow" declines it cleanly
+        deny_resp = coord.handle(AgentEvent(trigger="voice", text="no, don't allow"))
+        assert "Cancelled" in deny_resp.message
+
+        # Ask again and approve naturally by saying "yes, allow" -> unlocks session folder & lists contents!
+        ask_resp2 = coord.handle(AgentEvent(trigger="voice", text=f'/fs ls "{private_dir}"'))
+        assert ask_resp2.proposal is not None
+        allow_resp = coord.handle(AgentEvent(trigger="voice", text="yes, allow"))
+        assert allow_resp.ok is True
+        assert "notes.txt" in allow_resp.message
+
+        # Level 3 Windows System32 remains strictly non-bypassable
+        l3_resp = coord.handle(AgentEvent(trigger="voice", text=r'/fs ls "C:\Windows\System32"'))
+        assert l3_resp.ok is False
+        assert l3_resp.proposal is None
+        assert "Level 3" in l3_resp.message
+    finally:
+        reg.stop_triggers()
+
+
+def test_internship_objectives_model_switch_compare_and_multi_agent_debug(sandbox_workspace: Path) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    qt_app = QApplication.instance() or QApplication([])
+    plugins = EnabledPluginsConfig()
+    plugins.agents["code_buddy"] = True
+    config = SidekickConfig(
+        allowed_roots=[str(sandbox_workspace)],
+        search_roots=[str(sandbox_workspace)],
+        audit_log_path=str(sandbox_workspace / "actions.jsonl"),
+        filesystem=FileSystemConfig(
+            state_path=str(sandbox_workspace / "fs_state.json"),
+            versions_dir=str(sandbox_workspace / "versions"),
+            backups_dir=str(sandbox_workspace / "backups"),
+            allow_dynamic_data_drives=False,
+        ),
+        part3_visual=Part3VisualConfig(visual_kb_dir=str(sandbox_workspace / "visual_kb")),
+        semantic_router=SemanticRouterConfig(learned_phrases_path=str(sandbox_workspace / "phrases.json")),
+        enabled_plugins=plugins,
+    )
+
+    class DualMockRouter(BaseModelRouter):
+        def infer(self, request: ModelRequest) -> ModelResponse:
+            if request.mode.value == "local":
+                return ModelResponse(text="Local answer via Ollama.", model_used="qwen3:4b", is_local=True, routing_reason="manual_local")
+            return ModelResponse(text="Online answer via Gemini.", model_used="gemini-3.5-flash-lite", is_local=False, routing_reason="manual_cloud", redactions_applied=1)
+
+    bus = EventBus()
+    reg, coord, _pol, aud = build_application(config, event_bus=bus, model_router=DualMockRouter())
+    shell = SidekickShell(
+        coordinator=coord,
+        ui_cfg={"drawer_width": 760, "drawer_height": 620, "auto_collapse": False, "ensure_mic_on_launch": False},
+        on_quit_callback=reg.stop_triggers,
+        event_bus=bus,
+        audit_log_path=aud.log_path,
+    )
+    try:
+        # 1. Voice/chat model switching updates the UI routing combo live
+        sw_loc = coord.handle(AgentEvent(trigger="voice", text="switch to offline mode"))
+        assert sw_loc.metadata.get("set_routing_mode") == "local"
+        shell.drawer._on_response(sw_loc)
+        assert shell.drawer._mode_combo.currentText() == "local"
+
+        sw_cld = coord.handle(AgentEvent(trigger="voice", text="use gemini"))
+        assert sw_cld.metadata.get("set_routing_mode") == "cloud"
+        shell.drawer._on_response(sw_cld)
+        assert shell.drawer._mode_combo.currentText() == "cloud"
+
+        # 2. Live side-by-side local vs cloud comparison through orchestration layer
+        cmp_resp = coord.handle(AgentEvent(trigger="chat", text="/compare explain decorators"))
+        assert cmp_resp.ok is True
+        assert "qwen3:4b" in cmp_resp.message
+        assert "gemini-3.5-flash-lite" in cmp_resp.message
+        assert cmp_resp.redactions_applied == 1
+
+        # 3. Multi-agent debug pipeline executes cleanly
+        dbg_resp = coord.handle(AgentEvent(trigger="chat", text="/debug check screen", workspace_path=str(sandbox_workspace)))
+        assert "multi_agent_pipeline" in dbg_resp.metadata
+        assert "code_buddy" in dbg_resp.metadata["multi_agent_pipeline"]
+        assert "visual_kb_rag" in dbg_resp.metadata["multi_agent_pipeline"]
+    finally:
+        shell._focus_timer.stop()
+        shell._drawer.shutdown()
+        shell._drawer.close()
+        shell._voice_overlay.close()
+        shell._pill.close()
+        if shell._tray is not None:
+            shell._tray.hide()
+        reg.stop_triggers()
+        qt_app.processEvents()
+
+
+
 

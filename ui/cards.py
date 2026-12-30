@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import html as _html
+import re as _re
 
 import pyperclip
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFontDatabase, QPixmap
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QFontDatabase, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -113,26 +116,32 @@ class ActionConfirmationCard(QFrame):
         )
         layout.addWidget(target_lbl)
 
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
-        self._confirm_btn = QPushButton("Confirm")
+        ask_lbl = QLabel("Do you really want to allow this? Say 'Yes, allow' or 'No, don't allow' — or click below:")
+        ask_lbl.setWordWrap(True)
+        ask_lbl.setStyleSheet("font-size: 11px; color: #FDE68A; font-weight: 500;")
+        layout.addWidget(ask_lbl)
+
+        self._confirm_btn = QPushButton("Allow")
         self._confirm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._confirm_btn.setStyleSheet(
-            f"QPushButton {{ {ui_font}background: #4C7DFF; color: #FFFFFF; border: none; "
-            "border-radius: 8px; padding: 6px 15px; font-weight: 600; font-size: 12px; }"
-            "QPushButton:hover { background: #3D6CEB; }"
-            "QPushButton:pressed { background: #345FD6; }"
+            f"QPushButton {{ {ui_font}background: #16A34A; color: #FFFFFF; border: none; "
+            "border-radius: 8px; padding: 6px 16px; font-weight: 600; font-size: 12px; }"
+            "QPushButton:hover { background: #15803D; }"
+            "QPushButton:pressed { background: #166534; }"
             "QPushButton:disabled { background: #292A2D; color: #777982; }"
         )
         self._confirm_btn.clicked.connect(lambda: self._resolve(True))
 
-        self._cancel_btn = QPushButton("Cancel")
+        self._cancel_btn = QPushButton("Don't Allow")
         self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._cancel_btn.setStyleSheet(
-            f"QPushButton {{ {ui_font}background: #1C1D20; color: #A1A1AA; border: 1px solid #303135; "
+            f"QPushButton {{ {ui_font}background: #2A191D; color: #FCA5A5; border: 1px solid #7F1D1D; "
             "border-radius: 8px; padding: 6px 13px; font-weight: 600; font-size: 12px; }"
-            "QPushButton:hover { background: #292A2D; color: #F3F3F3; }"
+            "QPushButton:hover { background: #3B1E24; color: #FFFFFF; border-color: #F87171; }"
             "QPushButton:disabled { background: #151618; color: #777982; border-color: #26272B; }"
         )
         self._cancel_btn.clicked.connect(lambda: self._resolve(False))
@@ -147,10 +156,17 @@ class ActionConfirmationCard(QFrame):
         self._status.setStyleSheet("font-size: 11px; color: #A1A1AA;")
         layout.addWidget(self._status)
 
+    def set_resolved(self, approved: bool) -> None:
+        """Visually mark this card resolved when confirmed/denied via voice or keyboard."""
+        self._confirm_btn.setEnabled(False)
+        self._cancel_btn.setEnabled(False)
+        self._status.setText("Allowed — executed." if approved else "Not allowed — cancelled.")
+        self._status.setVisible(True)
+
     def _resolve(self, approved: bool) -> None:
         self._confirm_btn.setEnabled(False)
         self._cancel_btn.setEnabled(False)
-        self._status.setText("Approved — executing..." if approved else "Cancelled.")
+        self._status.setText("Allowed — executing..." if approved else "Not allowed — cancelled.")
         self._status.setVisible(True)
         self.decided.emit(self._action_id, approved)
 
@@ -1444,3 +1460,569 @@ class TaskProgressCard(QFrame):
             buttons.addWidget(undo_btn)
         buttons.addStretch()
         layout.addLayout(buttons)
+
+
+class VisualKBCard(QFrame):
+    """Multimodal Visual RAG card rendering retrieved screenshot thumbnails, similarity score & saved fixes."""
+
+    command_requested = Signal(str)
+
+    def __init__(self, matches: list[dict[str, Any]], parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("VisualKBCard")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        ui_font = _ui_font_rule()
+        mono_font = _mono_family()
+        self.setStyleSheet(
+            f"""
+            #VisualKBCard {{
+                background: #18191C;
+                border: 1px solid #303135;
+                border-left: 3px solid #8B5CF6;
+                border-radius: 12px;
+            }}
+            #VisualKBCard QLabel {{ {ui_font} color: #F3F3F3; background: transparent; border: none; }}
+            """
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(13, 11, 13, 11)
+        layout.setSpacing(8)
+
+        hdr = QLabel(f"VISUAL RAG KNOWLEDGE BASE · {len(matches)} MATCH(ES)")
+        hdr.setStyleSheet("color: #C4B5FD; font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;")
+        layout.addWidget(hdr)
+
+        for item in matches[:4]:
+            row_frame = QFrame()
+            row_frame.setStyleSheet(
+                "QFrame { background: #121316; border: 1px solid #26272B; border-radius: 9px; }"
+            )
+            r_lay = QHBoxLayout(row_frame)
+            r_lay.setContentsMargins(8, 7, 8, 7)
+            r_lay.setSpacing(9)
+
+            img_path = str(item.get("image_path") or "")
+            if img_path and Path(img_path).is_file():
+                pix = QPixmap(img_path)
+                if not pix.isNull():
+                    thumb = QLabel()
+                    thumb.setFixedSize(78, 52)
+                    thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    thumb.setPixmap(
+                        pix.scaled(78, 52, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                    )
+                    thumb.setStyleSheet("background: #0B0C0E; border: 1px solid #2A2B30; border-radius: 6px;")
+                    r_lay.addWidget(thumb)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(3)
+            title = str(item.get("title") or "Visual Memory")
+            score_pct = int(round(float(item.get("score") or 0.0) * 100))
+            kind = str(item.get("kind") or "visual")
+            t_lbl = QLabel(f"{title}  ·  {score_pct}% match ({kind})")
+            t_lbl.setWordWrap(True)
+            t_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #F3F3F3;")
+            info_col.addWidget(t_lbl)
+
+            sol = str(item.get("solution") or item.get("summary") or "").strip()
+            if sol:
+                s_lbl = QLabel(sol if len(sol) <= 130 else sol[:127] + "...")
+                s_lbl.setWordWrap(True)
+                s_lbl.setStyleSheet("font-size: 10.5px; color: #A1A1AA;")
+                info_col.addWidget(s_lbl)
+
+            act_row = QHBoxLayout()
+            act_row.setSpacing(6)
+            if img_path and Path(img_path).is_file():
+                exp_b = QPushButton("Explain Image")
+                exp_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                exp_b.setStyleSheet(
+                    f"QPushButton {{ {ui_font}background: #1C1D20; color: #C4B5FD; border: 1px solid #3B2F63; "
+                    "border-radius: 6px; padding: 2px 8px; font-size: 10px; font-weight: 500; }"
+                    "QPushButton:hover { background: #26203B; border-color: #8B5CF6; }"
+                )
+                exp_b.clicked.connect(lambda _c=False, p=img_path: self.command_requested.emit(f'/explain "{p}"'))
+                act_row.addWidget(exp_b)
+            if sol:
+                cp_b = QPushButton("Copy Fix")
+                cp_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                cp_b.setStyleSheet(
+                    f"QPushButton {{ {ui_font}background: #1C1D20; color: #E4E4E7; border: 1px solid #303135; "
+                    "border-radius: 6px; padding: 2px 8px; font-size: 10px; }"
+                    "QPushButton:hover { background: #292A2D; border-color: #4C7DFF; }"
+                )
+                cp_b.clicked.connect(lambda _c=False, txt=sol: pyperclip.copy(txt))
+                act_row.addWidget(cp_b)
+            act_row.addStretch()
+            info_col.addLayout(act_row)
+
+            r_lay.addLayout(info_col, 1)
+            layout.addWidget(row_frame)
+
+
+def _format_research_markdown_html(md_text: str) -> str:
+    """Render clean Markdown summaries/study notes safely as RichText HTML with highlighted timestamps."""
+    lines = (md_text or "").splitlines()
+    if not lines:
+        return "<div style='color:#777982;'>No notes available.</div>"
+
+    mono = _mono_family()
+    inline_code_css = (
+        f"{mono}font-size:11px; color:#F3F3F3; background:#24262B; "
+        "padding:1px 5px; border-radius:4px;"
+    )
+    ts_css = (
+        f"{mono}font-size:10.5px; color:#93C5FD; background:#1A2438; "
+        "padding:1px 5px; border-radius:4px; font-weight:600;"
+    )
+
+    def _inline(raw: str) -> str:
+        esc = _html.escape(raw)
+        esc = _re.sub(
+            r"`([^`]+)`",
+            lambda m: f'<code style="{inline_code_css}">{m.group(1)}</code>',
+            esc,
+        )
+        esc = _re.sub(r"\*\*([^*]+)\*\*", r"<b style='color:#FFFFFF;'>\1</b>", esc)
+        esc = _re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<i>\1</i>", esc)
+        esc = _re.sub(
+            r"\[(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–\-]\s*\d{1,2}:\d{2}(?::\d{2})?)?)\]",
+            lambda m: f'<span style="{ts_css}">[{m.group(1)}]</span>',
+            esc,
+        )
+        return esc
+
+    blocks: list[str] = []
+    code_buf: list[str] = []
+    in_code = False
+
+    def _flush_code() -> None:
+        if code_buf:
+            body = "\n".join(_html.escape(ln) for ln in code_buf)
+            blocks.append(
+                f"<pre style='{mono}font-size:10.5px; color:#E4E4E7; background:#0D0E11; "
+                f"border:1px solid #2A2B30; border-radius:7px; padding:7px 9px; "
+                f"margin:5px 0; white-space:pre-wrap;'>{body}</pre>"
+            )
+            code_buf.clear()
+
+    for line in lines:
+        s = line.strip()
+        if s.startswith("```"):
+            if in_code:
+                _flush_code()
+                in_code = False
+            else:
+                in_code = True
+            continue
+        if in_code:
+            code_buf.append(line)
+            continue
+        if not s:
+            blocks.append("<div style='height:5px;'></div>")
+            continue
+
+        m_hdr = _re.match(r"^(#{1,4})\s+(.+)$", s)
+        if m_hdr:
+            lvl = len(m_hdr.group(1))
+            sz = "14px" if lvl == 1 else ("13px" if lvl == 2 else "12px")
+            col = "#FFFFFF" if lvl <= 2 else "#93C5FD"
+            blocks.append(
+                f"<div style='font-size:{sz}; font-weight:700; color:{col}; "
+                f"margin:7px 0 3px 0;'>{_inline(m_hdr.group(2))}</div>"
+            )
+            continue
+
+        if s.startswith(("> ", "&gt; ")):
+            q_body = s[2:] if s.startswith("> ") else s[5:]
+            blocks.append(
+                f"<div style='border-left:2px solid #4C7DFF; padding-left:8px; "
+                f"color:#A1A1AA; margin:3px 0; font-style:italic;'>{_inline(q_body)}</div>"
+            )
+            continue
+
+        m_bul = _re.match(r"^[-*•]\s+(.+)$", s)
+        if m_bul:
+            blocks.append(
+                f"<div style='margin:2px 0 2px 8px; line-height:1.48; color:#E4E4E7;'>"
+                f"<span style='color:#60A5FA; font-weight:700;'>•</span>&nbsp;&nbsp;{_inline(m_bul.group(1))}</div>"
+            )
+            continue
+
+        m_num = _re.match(r"^(\d+)[.)]\s+(.+)$", s)
+        if m_num:
+            blocks.append(
+                f"<div style='margin:2px 0 2px 8px; line-height:1.48; color:#E4E4E7;'>"
+                f"<span style='color:#93C5FD; font-weight:600;'>{m_num.group(1)}.</span>&nbsp;&nbsp;{_inline(m_num.group(2))}</div>"
+            )
+            continue
+
+        blocks.append(
+            f"<div style='line-height:1.5; margin-bottom:3px; color:#E4E4E7;'>{_inline(s)}</div>"
+        )
+
+    _flush_code()
+    return "".join(blocks)
+
+
+class ResearchSummaryCard(QFrame):
+    """Compact eye-level Visual RAG card showing the short summary plus 1-click Open in Notes & NotebookLM export."""
+
+    command_requested = Signal(str)
+    followup_requested = Signal(str)
+    save_notes_requested = Signal(str, str)
+    open_notes_requested = Signal(str, str, str)
+    open_platform_requested = Signal(str, str, str, str, str)
+
+    def __init__(self, research: dict[str, Any], parent=None) -> None:
+        super().__init__(parent)
+        self._research = dict(research)
+        self._title = str(research.get("title") or "Research Notes")
+        self._source_url = str(research.get("source_url") or "")
+        self._content_md = str(research.get("content_markdown") or "")
+        self._short_summary = str(research.get("short_summary") or "").strip() or self._derive_short_preview(self._content_md)
+        self._note_file_path = str(research.get("note_file_path") or "")
+        self._source_type = str(research.get("source_type") or "screen").lower()
+        self._full_expanded = False
+        self.setObjectName("ResearchSummaryCard")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+
+        ui_font = _ui_font_rule()
+        mono_font = _mono_family()
+        accent = "#F87171" if self._source_type == "youtube" else ("#38BDF8" if self._source_type == "webpage" else "#8B5CF6")
+
+        self.setStyleSheet(
+            f"""
+            #ResearchSummaryCard {{
+                background-color: #16171C;
+                border: 1px solid #30323C;
+                border-left: 3px solid {accent};
+                border-radius: 12px;
+            }}
+            #ResearchSummaryCard QLabel {{
+                {ui_font}
+                color: #F3F3F3;
+                background: transparent;
+                border: none;
+            }}
+            """
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(13, 10, 13, 10)
+        layout.setSpacing(8)
+
+        # Row 1: Compact Source & Status Header (always fits <= 420px without horizontal overflow)
+        hdr = QHBoxLayout()
+        hdr.setSpacing(5)
+        ico_name = "play-circle" if self._source_type == "youtube" else ("globe" if self._source_type == "webpage" else "sparkles")
+        src_ico = QLabel()
+        src_ico.setFixedSize(14, 14)
+        src_ico.setPixmap(render_pixmap(ico_name, color=accent, size=14))
+        hdr.addWidget(src_ico)
+
+        src_lbl = {
+            "youtube": "YOUTUBE RESEARCH",
+            "webpage": "WEB RESEARCH",
+            "screen": "SCREEN RESEARCH",
+        }.get(self._source_type, "VISUAL RAG")
+        hdr_title = QLabel(src_lbl)
+        hdr_title.setStyleSheet("color: #C4B5FD; font-size: 9.5px; font-weight: 700; letter-spacing: 0.6px;")
+        hdr.addWidget(hdr_title)
+        hdr.addStretch()
+
+        if research.get("transcript_available"):
+            tr_pill = QLabel("Transcript ✓")
+            tr_pill.setStyleSheet(
+                f"{mono_font}background: #13251D; color: #86EFAC; border: 1px solid #1E4D35; "
+                "border-radius: 7px; padding: 1px 6px; font-size: 9px; font-weight: 600;"
+            )
+            hdr.addWidget(tr_pill)
+
+        model_used = str(research.get("model_used") or "")
+        if model_used:
+            short_model = model_used if len(model_used) <= 22 else (model_used[:19] + "...")
+            m_pill = QLabel(short_model)
+            m_pill.setToolTip(f"Synthesized by {model_used}")
+            m_pill.setStyleSheet(
+                f"{mono_font}background: #101112; color: #A1A1AA; border: 1px solid #2A2B30; "
+                "border-radius: 7px; padding: 1px 6px; font-size: 9px;"
+            )
+            hdr.addWidget(m_pill)
+        layout.addLayout(hdr)
+
+        # Row 2: Compact Source Strip (Thumbnail + Title + Creator + URL)
+        hero = QFrame()
+        hero.setStyleSheet(
+            "QFrame { background: #111216; border: 1px solid #262830; border-radius: 9px; }"
+            "QFrame QLabel { border: none; background: transparent; }"
+        )
+        hero_row = QHBoxLayout(hero)
+        hero_row.setContentsMargins(8, 7, 8, 7)
+        hero_row.setSpacing(9)
+
+        img_path = str(research.get("image_path") or "")
+        if img_path and Path(img_path).is_file():
+            pix = QPixmap(img_path)
+            if not pix.isNull():
+                thumb = QLabel()
+                thumb.setFixedSize(84, 50)
+                thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                thumb.setPixmap(
+                    pix.scaled(80, 46, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                )
+                thumb.setStyleSheet("background: #0A0B0E; border: 1px solid #2A2C34; border-radius: 6px;")
+                hero_row.addWidget(thumb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        meta_col = QVBoxLayout()
+        meta_col.setSpacing(2)
+
+        title_lbl = QLabel(self._title)
+        title_lbl.setWordWrap(True)
+        title_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        title_lbl.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #FFFFFF;")
+        meta_col.addWidget(title_lbl)
+
+        author = str(research.get("author") or "").strip()
+        kb_id = str(research.get("kb_entry_id") or "")
+        sub_parts: list[str] = []
+        if author:
+            sub_parts.append(author)
+        if kb_id:
+            sub_parts.append("Visual RAG Saved")
+        if self._note_file_path:
+            sub_parts.append("Notes .md Ready")
+        if sub_parts:
+            sub_lbl = QLabel("  ·  ".join(sub_parts))
+            sub_lbl.setWordWrap(True)
+            sub_lbl.setStyleSheet("font-size: 10px; color: #A1A1AA;")
+            meta_col.addWidget(sub_lbl)
+
+        if self._source_url:
+            short_url = self._source_url if len(self._source_url) <= 44 else self._source_url[:41] + "..."
+            url_btn = QPushButton(short_url)
+            url_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            url_btn.setToolTip(f"Open {self._source_url}")
+            url_btn.setStyleSheet(
+                f"QPushButton {{ {mono_font}background: transparent; color: #60A5FA; border: none; "
+                "padding: 0; text-align: left; font-size: 9.5px; }}"
+                "QPushButton:hover { color: #93C5FD; text-decoration: underline; }"
+            )
+            url_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._source_url)))
+            meta_col.addWidget(url_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        hero_row.addLayout(meta_col, 1)
+        layout.addWidget(hero)
+
+        # Row 3: Crisp Short Summary (Always Visible Right at Eye Level!)
+        short_box = QFrame()
+        short_box.setStyleSheet(
+            "QFrame { background: #101114; border: 1px solid #26272E; border-radius: 9px; }"
+            "QFrame QLabel { border: none; background: transparent; }"
+        )
+        sb_lay = QVBoxLayout(short_box)
+        sb_lay.setContentsMargins(10, 8, 10, 8)
+        sb_lay.setSpacing(4)
+
+        short_hdr = QLabel("SHORT SUMMARY")
+        short_hdr.setStyleSheet("color: #93C5FD; font-size: 9.5px; font-weight: 700; letter-spacing: 0.7px;")
+        sb_lay.addWidget(short_hdr)
+
+        self._short_lbl = QLabel()
+        self._short_lbl.setWordWrap(True)
+        self._short_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._short_lbl.setText(_format_research_markdown_html(self._short_summary))
+        self._short_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._short_lbl.setStyleSheet("font-size: 12px; color: #E4E4E7;")
+        sb_lay.addWidget(self._short_lbl)
+        layout.addWidget(short_box)
+
+        # Row 4: Optional Collapsible Inline Full Notes (Kept Collapsed by Default for Zero Clutter)
+        self._toggle_full_btn = QPushButton("Show full notes inline ▾")
+        self._toggle_full_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_full_btn.setStyleSheet(
+            f"QPushButton {{ {ui_font}background: transparent; color: #8E95A8; border: none; "
+            "padding: 1px 2px; text-align: left; font-size: 10.5px; font-weight: 500; }}"
+            "QPushButton:hover { color: #93C5FD; }"
+        )
+        self._toggle_full_btn.clicked.connect(self._toggle_full_notes)
+
+        self._full_scroll = QScrollArea()
+        self._full_scroll.setWidgetResizable(True)
+        self._full_scroll.setMaximumHeight(260)
+        self._full_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._full_scroll.setVisible(False)
+        self._full_scroll.setStyleSheet(
+            "QScrollArea { background: #0E0F12; border: 1px solid #26272E; border-radius: 9px; }"
+        )
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        ib = QVBoxLayout(inner)
+        ib.setContentsMargins(10, 8, 10, 8)
+        ib.setSpacing(0)
+
+        full_lbl = QLabel()
+        full_lbl.setWordWrap(True)
+        full_lbl.setTextFormat(Qt.TextFormat.RichText)
+        full_lbl.setText(_format_research_markdown_html(self._content_md or self._short_summary))
+        full_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        full_lbl.setStyleSheet("font-size: 11.5px; color: #E4E4E7;")
+        ib.addWidget(full_lbl)
+        ib.addStretch()
+        self._full_scroll.setWidget(inner)
+
+        has_longer_full = bool(self._content_md and self._content_md.strip() != self._short_summary.strip())
+        self._toggle_full_btn.setVisible(has_longer_full)
+        layout.addWidget(self._toggle_full_btn)
+        layout.addWidget(self._full_scroll)
+
+        # Row 5: Primary Notes & Platform Export Action Bar
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+
+        self._open_notes_btn = QPushButton("Open in Notes")
+        self._open_notes_btn.setIcon(get_icon("file-text", color="#FFFFFF", size=13))
+        self._open_notes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._open_notes_btn.setToolTip("Open full detailed summary in your Notes / Markdown app")
+        self._open_notes_btn.setStyleSheet(
+            f"QPushButton {{ {ui_font}background: #4C7DFF; color: #FFFFFF; border: none; "
+            "border-radius: 7px; padding: 5px 11px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #3D6CEB; }"
+        )
+        self._open_notes_btn.clicked.connect(self._on_open_in_notes)
+        btn_row.addWidget(self._open_notes_btn)
+
+        self._notebooklm_btn = QPushButton("NotebookLM")
+        self._notebooklm_btn.setIcon(get_icon("sparkles", color="#C4B5FD", size=12))
+        self._notebooklm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._notebooklm_btn.setToolTip("Copy full notes & source URL to clipboard and open Google NotebookLM")
+        self._notebooklm_btn.setStyleSheet(
+            f"QPushButton {{ {ui_font}background: #201C30; color: #DDD6FE; border: 1px solid #4C3F7A; "
+            "border-radius: 7px; padding: 5px 10px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #2A2442; border-color: #8B5CF6; color: #FFFFFF; }"
+        )
+        self._notebooklm_btn.clicked.connect(lambda: self._emit_platform("notebooklm"))
+        btn_row.addWidget(self._notebooklm_btn)
+
+        self._more_open_btn = QPushButton("Open in ▾")
+        self._more_open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._more_open_btn.setToolTip("Send full notes to Notepad, VS Code, Google Docs, Notion, or save .md")
+        self._more_open_btn.setStyleSheet(
+            f"QPushButton {{ {ui_font}background: #1C1D20; color: #E4E4E7; border: 1px solid #303135; "
+            "border-radius: 7px; padding: 5px 9px; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background: #292A2D; border-color: #4C7DFF; }"
+        )
+        self._more_open_btn.clicked.connect(self._show_open_platform_menu)
+        btn_row.addWidget(self._more_open_btn)
+
+        self._copy_btn = QPushButton("Copy")
+        self._copy_btn.setIcon(get_icon("copy", color="#A1A1AA", size=12))
+        self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_btn.setToolTip("Copy full Markdown notes to clipboard")
+        self._copy_btn.setStyleSheet(
+            f"QPushButton {{ {ui_font}background: #1C1D20; color: #A1A1AA; border: 1px solid #303135; "
+            "border-radius: 7px; padding: 5px 9px; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background: #292A2D; color: #F3F3F3; border-color: #4C7DFF; }"
+        )
+        self._copy_btn.clicked.connect(self._on_copy)
+        btn_row.addWidget(self._copy_btn)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        self._export_status_lbl = QLabel("")
+        self._export_status_lbl.setWordWrap(True)
+        self._export_status_lbl.setVisible(False)
+        self._export_status_lbl.setStyleSheet("font-size: 10.5px; color: #86EFAC;")
+        layout.addWidget(self._export_status_lbl)
+
+    @staticmethod
+    def _derive_short_preview(md_text: str) -> str:
+        lines = [ln.strip() for ln in (md_text or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not lines:
+            return "Summary ready — click Open in Notes to view the full write-up."
+        picked = [ln if len(ln) <= 130 else ln[:127] + "..." for ln in lines[:4]]
+        return "\n".join(picked)
+
+    def _full_export_markdown(self) -> str:
+        header = f"# {self._title}\n" + (f"Source: {self._source_url}\n\n" if self._source_url else "\n")
+        return header + (self._content_md or self._short_summary)
+
+    def _toggle_full_notes(self) -> None:
+        self._full_expanded = not self._full_expanded
+        self._full_scroll.setVisible(self._full_expanded)
+        self._toggle_full_btn.setText("Hide full notes inline ▴" if self._full_expanded else "Show full notes inline ▾")
+
+    def _on_open_in_notes(self) -> None:
+        self._export_status_lbl.setText("Opening full notes in your Notes app...")
+        self._export_status_lbl.setVisible(True)
+        self.open_notes_requested.emit(self._note_file_path, self._title, self._full_export_markdown())
+
+    def _emit_platform(self, platform: str) -> None:
+        status_map = {
+            "notebooklm": "Copied full notes & URL — paste straight into NotebookLM!",
+            "google_docs": "Copied full notes — opening a fresh Google Doc (Ctrl+V to paste).",
+            "notion": "Copied full notes — opening Notion (Ctrl+V to paste).",
+            "notepad": "Opened full notes in Windows Notepad.",
+            "vscode": "Opened full notes in VS Code.",
+            "reveal": "Revealed saved Markdown file in File Explorer.",
+        }
+        self._export_status_lbl.setText(status_map.get(platform, f"Opened in {platform}."))
+        self._export_status_lbl.setVisible(True)
+        self.open_platform_requested.emit(
+            platform,
+            self._note_file_path,
+            self._source_url,
+            self._title,
+            self._full_export_markdown(),
+        )
+
+    def _show_open_platform_menu(self) -> None:
+        ui_font = _ui_font_rule()
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ {ui_font} background: #1C1D20; color: #F3F3F3; "
+            "border: 1px solid #303135; border-radius: 9px; padding: 5px; }}"
+            "QMenu::item { padding: 6px 14px; border-radius: 6px; }"
+            "QMenu::item:selected { background: #292A2D; }"
+            "QMenu::separator { height: 1px; background: #303135; margin: 4px 8px; }"
+        )
+        actions: list[tuple[str, Any]] = [
+            ("Open in Default Notes App", self._on_open_in_notes),
+            ("Open in Notepad", lambda: self._emit_platform("notepad")),
+            ("Open in VS Code", lambda: self._emit_platform("vscode")),
+            ("---", None),
+            ("Open in Google NotebookLM", lambda: self._emit_platform("notebooklm")),
+            ("Open in Google Docs", lambda: self._emit_platform("google_docs")),
+            ("Open in Notion", lambda: self._emit_platform("notion")),
+            ("---", None),
+            ("Reveal Notes File in Explorer", lambda: self._emit_platform("reveal")),
+            ("Save Copy As .md...", self._on_save_md),
+            ("Make More Detailed Notes", self._on_more_detailed),
+            ("Ask Follow-Up Question...", lambda: self.followup_requested.emit(f'/research About "{self._title[:40]}": ')),
+        ]
+        for label, cb in actions:
+            if label == "---":
+                menu.addSeparator()
+                continue
+            act = QAction(label, menu)
+            act.triggered.connect(cb)
+            menu.addAction(act)
+        menu.exec(self._more_open_btn.mapToGlobal(self._more_open_btn.rect().bottomLeft()))
+
+    def _on_more_detailed(self) -> None:
+        target_ref = self._source_url or self._title
+        self.command_requested.emit(
+            f"/research Give me comprehensive, detailed structured study notes with timestamps, key concepts, and examples from {target_ref}"
+        )
+
+    def _on_copy(self) -> None:
+        try:
+            pyperclip.copy(self._full_export_markdown())
+            self._copy_btn.setText("Copied ✓")
+            self._export_status_lbl.setText("Copied full detailed notes to clipboard.")
+            self._export_status_lbl.setVisible(True)
+        except Exception:
+            self._copy_btn.setText("Failed")
+
+    def _on_save_md(self) -> None:
+        self.save_notes_requested.emit(self._title, self._full_export_markdown())

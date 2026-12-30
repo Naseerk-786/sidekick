@@ -106,6 +106,7 @@ class ActionProposal(BaseModel):
         "fs_watch_start",
         "fs_schedule_backup",
         "fs_close_window",
+        "fs_allow_folder_access",
         "mic_release_app",
     ]
     risk_tier: RiskTier = RiskTier.TIER_1_CONFIRM_REQUIRED

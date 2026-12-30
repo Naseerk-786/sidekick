@@ -656,10 +656,22 @@ class FileSystemAgent(BaseAgent):
                 outcome=str(exc)[:200],
                 agent_id=self.manifest.agent_id,
             )
+            if is_l3:
+                return AgentResponse(
+                    message=(
+                        f"{exc}\n\n"
+                        "*Level 3 paths (Windows system folders, Program Files, browser credentials, and `.ssh`) "
+                        "stay permanently protected so no AI or voice command can damage your OS or expose secrets.*"
+                    ),
+                    agent_id=self.manifest.agent_id,
+                    trace=["FileAccessPolicy: LEVEL 3 BLOCKED"],
+                    ok=False,
+                    metadata={"quick_chips": ["/fs ls Downloads", "/fs ls D:\\", "/fs policy"]},
+                )
             return AgentResponse(
                 message=str(exc),
                 agent_id=self.manifest.agent_id,
-                trace=[f"FileAccessPolicy: {'LEVEL 3 BLOCKED' if is_l3 else 'ERROR'}"],
+                trace=["FileAccessPolicy: ERROR"],
                 ok=False,
             )
 
@@ -739,6 +751,25 @@ class FileSystemAgent(BaseAgent):
                     agent_id=self.manifest.agent_id,
                     ok=True,
                 )
+
+            if kind == "fs_allow_folder_access":
+                ok_grant, msg_grant = self.fs_policy.grant_session_folder_access(target)
+                if not ok_grant:
+                    return AgentResponse(message=msg_grant, agent_id=self.manifest.agent_id, ok=False)
+                self._log_approved(kind, target, "session_access_granted")
+                follow = str(payload.get("follow_action") or "list")
+                if follow == "preview":
+                    resp = self._handle_preview(target)
+                    resp.message = f"{msg_grant}\n\n{resp.message}"
+                    return resp
+                resp = self._handle_list(
+                    target,
+                    show_hidden=bool(payload.get("show_hidden", False)),
+                    sort_by=str(payload.get("sort_by") or "name"),
+                    record_history=True,
+                )
+                resp.message = f"{msg_grant}\n\n{resp.message}"
+                return resp
 
             if kind == "fs_undo":
                 res = self._core.undo_last_operation()
@@ -971,6 +1002,20 @@ class FileSystemAgent(BaseAgent):
         )
 
     def _handle_list(self, raw_path: str, *, show_hidden: bool = False, sort_by: str = "name", record_history: bool = True) -> AgentResponse:
+        resolved = self._core.resolve_path(raw_path)
+        dec = self.fs_policy.classify_path(resolved)
+        if dec.access_level == AccessLevel.LEVEL_2_APPROVAL_REQUIRED and dec.canonical_path:
+            return self._propose(
+                kind="fs_allow_folder_access",
+                target_path=dec.canonical_path,
+                summary=f"Allow session access to Level 2 folder `{dec.canonical_path}` and list its contents",
+                payload={"follow_action": "list", "show_hidden": show_hidden, "sort_by": sort_by},
+                custom_message=(
+                    f"`{dec.canonical_path}` is protected under **Level 2 (Approval Required)**: {dec.reason}\n\n"
+                    "Do you really want to allow Sidekick to open this folder? Say **Yes, allow** or click **Allow** below."
+                ),
+                access_note=dec.reason,
+            )
         listing = self._core.list_directory(raw_path, show_hidden=show_hidden, sort_by=sort_by, record_history=record_history)
         lvl_tag = "L1 Allowed" if listing["access_level"] == AccessLevel.LEVEL_1_ALLOWED.value else "L2 Restricted"
         lines = [f"**Folder (`{listing['path']}` · {listing['total_entries']} items · `{lvl_tag}`):**"]

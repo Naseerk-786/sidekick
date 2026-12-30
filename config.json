@@ -27,9 +27,11 @@
     "voice_ptt": "<alt>+<space>"
   },
   "ui": {
-    "drawer_width": 760,
-    "drawer_height": 620,
+    "drawer_width": 780,
+    "drawer_height": 680,
     "auto_collapse": true,
+    "auto_hide_after_action": true,
+    "compact_toolbars": true,
     "default_mode": "auto",
     "default_interaction_mode": "text",
     "ensure_mic_on_launch": true
@@ -52,8 +54,9 @@
     "vision_local_model": "qwen2.5vl:3b",
     "cloud_provider": "gemini",
     "cloud_model": "gemini-3.5-flash-lite",
-    "request_timeout_sec": 30.0,
-    "keep_alive": "2m"
+    "request_timeout_sec": 60.0,
+    "keep_alive": "2m",
+    "auto_start_ollama": true
   },
   "part3_visual": {
     "visual_kb_dir": "data/visual_kb",
@@ -116,6 +119,7 @@
       "git_tools": true,
       "ui_action": true,
       "code_buddy": true,
+      "research": true,
       "afk_digest": true,
       "gmail": true,
       "github": true,

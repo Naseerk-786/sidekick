@@ -14,6 +14,7 @@ from typing import Any
 
 from agents.app_actions import AppActionRegistry, parse_universal_command
 from agents.app_discovery import ALIAS_TO_CANONICAL, AppCatalog, normalize_app_token
+from agents.research_agent import looks_like_research_request
 from agents.nlp_router import (
     explain_out_of_limits,
     match_conversational_smalltalk,
@@ -147,7 +148,7 @@ class RuleCoordinator(BaseCoordinator):
     def bind_model_router(self, model_router: BaseModelRouter | None) -> None:
         """Attach or swap a Part 2 BaseModelRouter orchestrator at runtime."""
         self._model_router = model_router
-        for agent_id in ("code_buddy", "afk_digest", "gmail", "github", "filesystem"):
+        for agent_id in ("code_buddy", "research", "afk_digest", "gmail", "github", "filesystem"):
             ag = self._registry.get_agent(agent_id)
             if ag is not None and hasattr(ag, "bind_model_router"):
                 ag.bind_model_router(model_router)
@@ -432,7 +433,7 @@ class RuleCoordinator(BaseCoordinator):
         fallback_ws = self._active_root(event.workspace_path)
 
         # Voice/chat speech barge-in and checkpoint approval commands
-        clean_ctl = re.sub(r"[.!?,]+$", "", lower).strip()
+        clean_ctl = " ".join(re.sub(r"[.!?,;]+", " ", lower).split())
         if clean_ctl in {"stop speaking", "be quiet", "mute speech", "quiet", "sidekick stop speaking"}:
             return self._record_turn(
                 trigger=event.trigger,
@@ -448,6 +449,22 @@ class RuleCoordinator(BaseCoordinator):
             )
 
         if clean_ctl in {
+            "yes",
+            "yeah",
+            "yep",
+            "yup",
+            "sure",
+            "ok",
+            "okay",
+            "allow",
+            "allow it",
+            "allow once",
+            "yes allow",
+            "yes allow it",
+            "yes please",
+            "yes do it",
+            "do it",
+            "grant",
             "approve",
             "approve step",
             "confirm",
@@ -455,19 +472,34 @@ class RuleCoordinator(BaseCoordinator):
             "yes confirm",
             "yes proceed",
             "go ahead",
+            "proceed",
         }:
             handled = self._handle_checkpoint_voice_decision(approved=True)
             if handled is not None:
                 return handled
 
         if clean_ctl in {
+            "no",
+            "nope",
+            "nah",
+            "don't",
+            "dont",
+            "don't allow",
+            "dont allow",
+            "not allow",
+            "do not allow",
+            "no don't allow",
+            "no dont allow",
+            "no cancel",
+            "deny",
             "cancel",
             "cancel task",
             "abort",
             "reject",
             "decline",
-            "no cancel",
+            "stop",
             "stop task",
+            "never mind",
         }:
             handled = self._handle_checkpoint_voice_decision(approved=False)
             if handled is not None:
@@ -555,6 +587,56 @@ class RuleCoordinator(BaseCoordinator):
                 workspace_path=event.workspace_path,
             )
 
+        # Live Online <-> Offline Model Switching via Orchestration Layer (Internship Guidelines #1 & #4)
+        if lower == "/switch" or lower.startswith("/switch "):
+            sw_arg = self._extract_arg(text, "/switch").strip().lower()
+            return self._handle_model_routing_switch(sw_arg, text, event, fallback_ws)
+
+        m_sw_nl = re.match(
+            r"^(?:switch\s+to|use|enable|activate|go)\s+(offline|local|ollama|online|cloud|gemini|auto)(?:\s+(?:mode|model|models|ai|orchestration))?[.!?]*$",
+            lower,
+        )
+        if m_sw_nl:
+            return self._handle_model_routing_switch(m_sw_nl.group(1), text, event, fallback_ws)
+
+        # Live Local vs Online Side-by-Side Model Orchestration Comparison (/compare)
+        if lower == "/compare" or lower.startswith("/compare "):
+            cmp_prompt = self._extract_arg(text, "/compare").strip()
+            return self._handle_model_compare(cmp_prompt, text, event, fallback_ws)
+
+        m_cmp_nl = re.match(
+            r"^compare\s+(?:local\s+and\s+(?:online|cloud)|offline\s+and\s+online|models)(?:\s+(?:on|for|with))?\s*(.*)$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if m_cmp_nl:
+            return self._handle_model_compare(m_cmp_nl.group(1).strip(), text, event, fallback_ws)
+
+        # Multi-Agent Autonomous Coding & Visual RAG Debug Pipeline (/debug)
+        if lower == "/debug" or lower.startswith("/debug "):
+            dbg_q = self._extract_arg(text, "/debug").strip()
+            return self._handle_multi_agent_debug(dbg_q, event, fallback_ws)
+
+        # Stealth Visual RAG Research (YouTube, webpages, active screen)
+        if lower == "/research" or lower.startswith("/research "):
+            res_q = self._extract_arg(text, "/research").strip()
+            return self._dispatch_and_track(
+                "research_summarize",
+                event,
+                {
+                    "intent": "research_summarize",
+                    "user_request": res_q or "Summarize the active YouTube video or webpage on my screen.",
+                    "target_path": fallback_ws,
+                    "target_hwnd": event.target_hwnd or event.metadata.get("target_hwnd"),
+                },
+            )
+
+        if re.match(
+            r"^(?:debug\s+(?:my\s+screen|this\s+error|my\s+code|this\s+code)|fix\s+(?:this|my)\s+(?:screen\s+)?(?:code\s+)?error|run\s+multi[- ]?agent\s+debug)(.*)$",
+            lower,
+        ):
+            return self._handle_multi_agent_debug(text, event, fallback_ws)
+
         if lower == "/ask" or lower.startswith("/ask "):
             raw_ask = self._extract_arg(text, "/ask")
             return self._handle_direct_ask(raw_ask, event, fallback_ws)
@@ -578,7 +660,9 @@ class RuleCoordinator(BaseCoordinator):
                     event,
                     {"intent": "visual_kb_save", "solution": note, "target_path": fallback_ws},
                 )
-            if kb_lower.startswith("search "):
+            if kb_lower in {"list", "all", "show"}:
+                kb_arg = ""
+            elif kb_lower.startswith("search "):
                 kb_arg = kb_arg[7:].strip()
             return self._dispatch_and_track(
                 "visual_kb_search",
@@ -1339,6 +1423,20 @@ class RuleCoordinator(BaseCoordinator):
                 g_intent, g_ctx = g_match
                 return self._dispatch_and_track(g_intent, event, g_ctx)
 
+        # Visual RAG Research natural-language intents (active only when research agent is enabled)
+        if self._registry.resolve_intent("research_summarize") is not None:
+            if looks_like_research_request(original_text) or looks_like_research_request(norm_text):
+                return self._dispatch_and_track(
+                    "research_summarize",
+                    event,
+                    {
+                        "intent": "research_summarize",
+                        "user_request": original_text,
+                        "target_path": fallback_ws,
+                        "target_hwnd": event.target_hwnd or event.metadata.get("target_hwnd"),
+                    },
+                )
+
         # Part 3 Visual Code Buddy & Visual KB natural-language intents (active only when code_buddy is enabled)
         if self._registry.resolve_intent("snap_help") is not None:
             p3_match = self._match_part3_visual_nl(norm_text, original_text, fallback_ws)
@@ -1501,16 +1599,25 @@ class RuleCoordinator(BaseCoordinator):
                 ]
                 return resp
 
-        # 8. Stage 2 Seam: if Part 2 ModelRouter is attached, in Voice Mode first attempt
-        #    AI Voice-to-Command Bridge so ANY task doable by text maps to its canonical Sidekick tool!
+        # 8. Stage 2 Seam: if Part 2 ModelRouter is attached, attempt AI Command Bridge
+        #    in Voice Mode OR for creative research/browser/screen phrasings so zero hardcoding is needed!
         is_voice_turn = (
             event.trigger == "voice"
             or event.metadata.get("origin_trigger") == "voice"
             or event.metadata.get("interaction_mode") == "voice"
         )
+        has_research_agent = self._registry.resolve_intent("research_summarize") is not None
+        may_be_creative_research = has_research_agent and bool(
+            re.search(
+                r"\b(?:youtube|video|lecture|tutorial|watching|playing|tab|webpage|web\s+page|article|"
+                r"notes?|flashcards?|quiz|takeaways?|recap|cheat\s*sheet|screen|currently\s+open)\b",
+                original_text,
+                flags=re.IGNORECASE,
+            )
+        )
         if (
             self._model_router is not None
-            and is_voice_turn
+            and (is_voice_turn or may_be_creative_research)
             and not event.metadata.get("ai_command_mapped")
         ):
             bridged_resp = self._try_ai_voice_command_bridge(original_text, event, fallback_ws)
@@ -3589,7 +3696,9 @@ class RuleCoordinator(BaseCoordinator):
             "- GitHub: `/gh status`, `/gh repos`, `/gh search <query>`, `/gh files <owner/repo>`, "
             "`/gh issues [owner/repo]`, `/gh prs [owner/repo]`, `/gh publish <folder_path>`, `/gh push`, `/gh pull`\n"
             "- Gmail: `/gmail status`, `/gmail connect`, `/gmail list`, `/gmail search <query>`, `/gmail summarize`\n"
-            "- Workspace & Git: `/tree [path]`, `/git [path]`, `/scaffold <name> --template <python|ml|web>`, `/use <path>`, `/status`, `/logs`\n"
+            "- Workspace, Git & Multi-Agent Debug: `/debug [question]`, `/tree [path]`, `/git [path]`, `/scaffold <name> --template <python|ml|web>`, `/use <path>`, `/status`, `/logs`\n"
+            "- Model Switching & Visual RAG: `/switch local`, `/switch cloud`, `/switch auto`, `/compare <prompt>`, `/kb list`, `/kb search <query>`, `/kb save [note]`\n"
+            "- Visual RAG Research (YouTube, webpages, active screen): `/research <exact user request>` — USE THIS whenever the user asks in ANY phrasing to summarize, take notes on, create flashcards/quiz from, extract takeaways from, or research a YouTube video, lecture, currently playing video, open webpage/article/tab, or what is on their screen; preserve their exact request wording after `/research `!\n"
             "- Apps, Web & Media: `/open <app_or_path_or_url>`, `/in <browser> open <site>`, `/in spotify play <song>`, `/find <query>`\n"
             "- Screen, Digest & Modes: `/snap`, `/snip`, `/ipynb`, `/digest`, `/mic`, `/mic release`, `/mode text`, `/mode voice`\n"
             "- Multi-step tasks: `/plan <step 1>; <step 2>`\n"
@@ -3634,6 +3743,11 @@ class RuleCoordinator(BaseCoordinator):
                 "/mic",
                 "/mode",
                 "/plan ",
+                "/switch",
+                "/compare",
+                "/debug",
+                "/research",
+                "/kb",
             )
             if not (
                 low_cand in {"approve", "cancel", "stop speaking"}
@@ -3659,6 +3773,211 @@ class RuleCoordinator(BaseCoordinator):
             return resp
         except Exception:
             return None
+
+    def _handle_model_routing_switch(
+        self,
+        raw_target: str,
+        raw_text: str,
+        event: AgentEvent,
+        fallback_ws: str,
+    ) -> AgentResponse:
+        mapping = {
+            "local": "local",
+            "offline": "local",
+            "ollama": "local",
+            "cloud": "cloud",
+            "online": "cloud",
+            "gemini": "cloud",
+            "auto": "auto",
+        }
+        chosen = mapping.get((raw_target or "").strip().lower())
+        if not chosen:
+            return self._record_turn(
+                trigger=event.trigger,
+                user_text=raw_text,
+                intent="model_switch_help",
+                response=AgentResponse(
+                    message=(
+                        "**Model Orchestration Modes:**\n"
+                        "• `/switch local` — 100% onboard Ollama (`qwen3:4b`, `qwen2.5-coder:3b`, `qwen2.5vl:3b`) + local CPU Whisper STT (zero internet calls).\n"
+                        "• `/switch cloud` — Online Gemini (`gemini-3.5-flash-lite`) with automatic Secret Redaction Gate.\n"
+                        "• `/switch auto` — 4-Rule Orchestration (Privacy Lock → Redaction → Live VRAM Guard → Task-Aware Model Selection)."
+                    ),
+                    agent_id="coordinator",
+                    trace=["ModelRouter: Listed orchestration switch modes"],
+                    metadata={
+                        "workspace_path": fallback_ws,
+                        "quick_chips": ["/switch local", "/switch cloud", "/switch auto", "/compare Explain Python decorators"],
+                    },
+                ),
+            )
+        labels = {
+            "local": "Offline / Local Ollama (`qwen3:4b`, `qwen2.5-coder:3b`, `qwen2.5vl:3b`, local Whisper STT)",
+            "cloud": "Online Cloud Gemini (`gemini-3.5-flash-lite` behind Secret Redaction Gate)",
+            "auto": "Auto 4-Rule Orchestration (Local-first with Privacy Lock + VRAM Guard + Cloud escalation)",
+        }
+        ollama_status_note = ""
+        if chosen in {"local", "auto"} and self._model_router is not None:
+            local_p = getattr(self._model_router, "local_provider", None)
+            ensure_fn = getattr(local_p, "ensure_running", None)
+            if callable(ensure_fn):
+                try:
+                    up = bool(ensure_fn())
+                    if up:
+                        list_fn = getattr(local_p, "list_installed_models", None)
+                        models = list_fn(force=True) if callable(list_fn) else []
+                        ollama_status_note = (
+                            f"\n\n*Local Ollama daemon online ({len(models)} model(s) ready).*"
+                            if models
+                            else "\n\n*Local Ollama daemon online.*"
+                        )
+                    elif chosen == "local":
+                        ollama_status_note = "\n\n*Warning: Local Ollama daemon could not be reached on port 11434.*"
+                except Exception:
+                    pass
+        return self._record_turn(
+            trigger=event.trigger,
+            user_text=raw_text,
+            intent=f"model_switch_{chosen}",
+            response=AgentResponse(
+                message=f"Switched orchestration layer to **{chosen.upper()}** — {labels[chosen]}.{ollama_status_note}",
+                agent_id="coordinator",
+                is_local=(chosen != "cloud"),
+                routing_reason=f"manual_switch_{chosen}",
+                trace=[f"ModelRouter: Switched routing mode -> {chosen}"],
+                metadata={
+                    "workspace_path": fallback_ws,
+                    "set_routing_mode": chosen,
+                },
+            ),
+        )
+
+    def _handle_model_compare(
+        self,
+        prompt_text: str,
+        raw_text: str,
+        event: AgentEvent,
+        fallback_ws: str,
+    ) -> AgentResponse:
+        if self._model_router is None:
+            return AgentResponse(
+                message="Orchestration ModelRouter is not enabled in this build.",
+                agent_id="coordinator",
+                ok=False,
+            )
+        q = prompt_text.strip() or "In two sentences, explain how a Python generator saves memory."
+        t0 = time.perf_counter()
+        local_resp = self._model_router.infer(
+            ModelRequest(
+                task_type="chat",
+                prompt=q,
+                folder_path=fallback_ws,
+                mode=RoutingMode.LOCAL_ONLY,
+            )
+        )
+        local_ms = round((time.perf_counter() - t0) * 1000.0)
+
+        t1 = time.perf_counter()
+        cloud_resp = self._model_router.infer(
+            ModelRequest(
+                task_type="chat",
+                prompt=q,
+                folder_path=fallback_ws,
+                mode=RoutingMode.CLOUD,
+            )
+        )
+        cloud_ms = round((time.perf_counter() - t1) * 1000.0)
+
+        lines = [
+            f"### Live Model Orchestration Comparison (`{q[:72]}`)",
+            f"**1. Onboard Local (`{local_resp.model_used}` · {local_ms} ms · `{local_resp.routing_reason}`):**",
+            local_resp.text[:500],
+            "",
+            f"**2. Online Cloud (`{cloud_resp.model_used}` · {cloud_ms} ms · `{cloud_resp.routing_reason}` · redacted: {cloud_resp.redactions_applied}):**",
+            cloud_resp.text[:500],
+        ]
+        return self._record_turn(
+            trigger=event.trigger,
+            user_text=raw_text,
+            intent="model_compare",
+            response=AgentResponse(
+                message="\n".join(lines),
+                agent_id="coordinator",
+                model_used=f"{local_resp.model_used} vs {cloud_resp.model_used}",
+                is_local=local_resp.is_local and cloud_resp.is_local,
+                routing_reason="orchestration_comparison",
+                redactions_applied=cloud_resp.redactions_applied,
+                trace=[
+                    f"ModelRouter Local: {local_resp.model_used} ({local_ms}ms)",
+                    f"ModelRouter Cloud: {cloud_resp.model_used} ({cloud_ms}ms, redacted={cloud_resp.redactions_applied})",
+                ],
+                metadata={
+                    "workspace_path": fallback_ws,
+                    "local_compare_ms": local_ms,
+                    "cloud_compare_ms": cloud_ms,
+                    "quick_chips": ["/switch local", "/switch cloud", "/switch auto"],
+                },
+            ),
+        )
+
+    def _handle_multi_agent_debug(
+        self,
+        question: str,
+        event: AgentEvent,
+        fallback_ws: str,
+    ) -> AgentResponse:
+        """Multi-Agent Coding Pipeline: CodeBuddy (Vision) -> VisualKB (Image RAG) -> GitTools -> ModelRouter."""
+        trace: list[str] = ["Multi-Agent Pipeline: Starting autonomous debug"]
+        cb = self._registry.get_agent("code_buddy")
+        git_ag = self._registry.get_agent("git_tools")
+
+        snap_resp: AgentResponse | None = None
+        if cb is not None:
+            snap_ev = event.model_copy(update={"trigger": "snap", "text": question})
+            snap_resp = cb.execute(snap_ev, {"intent": "snap_help", "target_path": fallback_ws})
+            trace.append(f"Agent 1 (CodeBuddy + VisualKB RAG): {snap_resp.trace[0] if snap_resp.trace else 'ok'}")
+
+        git_excerpt = ""
+        if git_ag is not None:
+            try:
+                g_resp = git_ag.execute(event, {"intent": "git_summary", "target_path": fallback_ws})
+                if g_resp.ok and g_resp.message:
+                    git_excerpt = g_resp.message[:550]
+                    trace.append("Agent 2 (GitTools): Inspected live workspace git status/diff")
+            except Exception:
+                pass
+
+        if snap_resp is None:
+            return AgentResponse(
+                message="Multi-agent debug requires `code_buddy` enabled in `config.json`.",
+                agent_id="coordinator",
+                trace=trace,
+                ok=False,
+            )
+
+        msg_parts = [snap_resp.message]
+        if git_excerpt:
+            msg_parts.append(f"\n**Recent Workspace Git Context (GitToolsAgent):**\n{git_excerpt}")
+
+        meta = dict(snap_resp.metadata or {})
+        meta["workspace_path"] = fallback_ws
+        meta["multi_agent_pipeline"] = ["code_buddy", "visual_kb_rag", "git_tools", "model_router"]
+        meta.setdefault("quick_chips", ["/kb save", "/kb list", "/git"])
+
+        combined = snap_resp.model_copy(
+            update={
+                "message": "\n".join(msg_parts),
+                "trace": [*trace, *snap_resp.trace],
+                "metadata": meta,
+            }
+        )
+        return self._record_turn(
+            trigger=event.trigger,
+            user_text=event.text,
+            intent="multi_agent_debug",
+            response=combined,
+            workspace_path=fallback_ws,
+        )
 
     def _start_task_plan(self, goal: str, event: AgentEvent, workspace: str) -> AgentResponse:
         if self._task_planner is None:
@@ -3770,6 +4089,10 @@ class RuleCoordinator(BaseCoordinator):
                 message=f"Cancelled: {proposal.summary}",
                 agent_id=agent_id,
                 trace=["Supervisor: Cancelled by user"],
+                metadata={
+                    "resolved_action_id": action_id,
+                    "resolved_approved": False,
+                },
             )
             planner = self._task_planner
             task_plan = (
@@ -3808,6 +4131,13 @@ class RuleCoordinator(BaseCoordinator):
                 ok=False,
             )
         resp = agent.execute_confirmed(proposal)
+        resp.metadata = {
+            **(resp.metadata or {}),
+            "resolved_action_id": action_id,
+            "resolved_approved": True,
+        }
+        if resp.ok and proposal.kind in {"launch_app", "launch_ide", "open_file", "open_url", "insert_text"}:
+            resp.metadata["auto_collapse_hint"] = True
         planner = self._task_planner
         task_plan = (
             planner.complete_confirmed_action(action_id, resp, approved=True)
@@ -3837,10 +4167,41 @@ class RuleCoordinator(BaseCoordinator):
             workspace_path=proposal.target_path,
         )
 
+    _AUTO_COLLAPSE_INTENTS = frozenset(
+        {
+            "app_launch",
+            "open_url",
+            "open_file",
+            "universal_action",
+            "ui_insert_text",
+            "workspace_launch_ide",
+            "fs_open_explorer",
+            "fs_open_file",
+            "fs_open_terminal",
+            "mic_settings",
+            "mic_sound_settings",
+        }
+    )
+
     def _dispatch_and_track(
         self, intent: str, event: AgentEvent, context: dict[str, Any]
     ) -> AgentResponse:
         response = self._dispatch(intent, event, context)
+        if response.proposal is not None:
+            if "do you really want to allow" not in response.message.lower():
+                response.message = (
+                    f"{response.message}\n\n"
+                    "*Do you really want to allow this? Say **Yes, allow** or **No, don't allow** — or click below.*"
+                )
+            response.metadata = {
+                **(response.metadata or {}),
+                "spoken_confirm_prompt": (
+                    f"Do you really want to allow Sidekick to {response.proposal.summary}? "
+                    "Say yes to allow, or no to cancel."
+                ),
+            }
+        elif response.ok and intent in self._AUTO_COLLAPSE_INTENTS:
+            response.metadata = {**(response.metadata or {}), "auto_collapse_hint": True}
         return self._record_turn(
             trigger=event.trigger,
             user_text=event.text,
@@ -3986,6 +4347,7 @@ class RuleCoordinator(BaseCoordinator):
                 "• `/model` — Live Part 2 ModelRouter status, Ollama models & GPU VRAM\n"
                 "• `/ask [--local|--cloud] <prompt>` — Ask the routed local/cloud LLM directly\n"
                 "• `/snap [question]` — Part 3 Visual Code Buddy: capture screen + OCR + `.ipynb` + `qwen2.5vl:3b` diagnosis\n"
+                "• `/research <request>` — Stealth Visual RAG Research: hides Sidekick, captures YouTube/webpage/screen + transcript, saves to LanceDB & notifies via pop-out\n"
                 "• `/kb [search <q> | save [note]]` — Search or save solved visual fixes in LanceDB Visual Knowledge Base\n"
                 "• `/explain [image_path]` — Explain the latest clipboard snip or screenshot\n"
                 "• `/ipynb [path]` — Inspect active Jupyter `.ipynb` cells & tracebacks directly\n"

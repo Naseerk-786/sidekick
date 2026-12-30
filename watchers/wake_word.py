@@ -58,6 +58,7 @@ class WakeWordWatcher(BaseTrigger):
         play_chime: bool = True,
         mic_manager: MicAccessManager | None = None,
         is_speaking_fn: Callable[[], bool] | None = None,
+        on_audio_level: Callable[[float, str], None] | None = None,
         model_factory: Callable[[], Any] | None = None,
         stream_factory: Callable[..., Any] | None = None,
         foreground_provider: Callable[[], int | None] | None = None,
@@ -77,6 +78,7 @@ class WakeWordWatcher(BaseTrigger):
         self._play_chime = bool(play_chime)
         self._mic_manager = mic_manager
         self._is_speaking_fn = is_speaking_fn
+        self._on_audio_level = on_audio_level
         self._model_factory = model_factory
         self._stream_factory = stream_factory
         self._foreground_provider = foreground_provider or (lambda: None)
@@ -416,9 +418,25 @@ class WakeWordWatcher(BaseTrigger):
             time.sleep(0.05)
         return self.is_armed and not self._stop_event.is_set()
 
+    def set_audio_level_callback(self, callback: Callable[[float, str], None] | None) -> None:
+        """Attach a thread-safe live audio RMS + voice state callback for the Animated Voice Orb."""
+        self._on_audio_level = callback
+
+    def _emit_audio_level(self, rms: float, state: str) -> None:
+        cb = self._on_audio_level
+        if callable(cb):
+            try:
+                # Map realistic laptop mic RMS (0.002 .. 0.12) onto smooth 0.0 .. 1.0 visual scale
+                norm = max(0.0, min(1.0, (rms - 0.002) / 0.075))
+                cb(norm, state)
+            except Exception:
+                pass
+
     def _handle_transcribed_utterance(self, captured_pcm: Any) -> None:
+        self._emit_audio_level(0.0, "thinking")
         result = self._transcribe_pcm_int16(captured_pcm)
         if result is None or not bool(getattr(result, "ok", False)):
+            self._emit_audio_level(0.0, "listening")
             return
         spoken = str(getattr(result, "text", "") or "").strip()
         if not spoken or self._stop_event.is_set():
@@ -621,12 +639,15 @@ class WakeWordWatcher(BaseTrigger):
                         speech_frame_count += 1
                         trailing_silence = 0
                         speech_chunks.append(arr_i16)
+                        self._emit_audio_level(rms, "hearing_speech")
                     elif heard_speech:
                         speech_chunks.append(arr_i16)
                         trailing_silence += 1
+                        self._emit_audio_level(rms, "hearing_speech")
                     else:
                         noise_floor = 0.92 * noise_floor + 0.08 * rms
                         pre_roll.append(arr_i16)
+                        self._emit_audio_level(rms * 0.35, "listening")
 
                     if heard_speech and (
                         (trailing_silence >= silence_frames_limit and speech_frame_count >= min_speech_frames)

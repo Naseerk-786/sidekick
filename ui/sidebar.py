@@ -6,8 +6,10 @@ import ctypes
 import html
 import os
 import re
+import subprocess
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from agents.research_agent import looks_like_research_request
 from core.contracts import AgentEvent, AgentResponse, RoutingMode
 from core.event_bus import EventBus
 from core.ports import BaseCoordinator, active_processes
@@ -60,10 +63,14 @@ from ui.cards import (
     GmailEmailDetailCard,
     GmailEmailListCard,
     PromptCopyCard,
+    ResearchSummaryCard,
     StorageReportCard,
+    VisualKBCard,
     VisualSnipCard,
 )
 from ui.icons import get_icon, render_pixmap
+from ui.research_toast import ResearchReadyToast
+from ui.voice_orb import FloatingVoiceOverlay, VoiceModeStage
 from watchers.voice_tts import VoiceTTSWatcher
 
 
@@ -819,6 +826,9 @@ class SidekickDrawer(QWidget):
     open_config_requested = Signal()
     quit_requested = Signal()
     interaction_mode_changed = Signal(str)
+    response_received = Signal(object)
+    stealth_research_started = Signal()
+    research_ready = Signal(object)
 
     def __init__(
         self,
@@ -828,6 +838,8 @@ class SidekickDrawer(QWidget):
         default_mode: str = "auto",
         default_interaction_mode: str = "text",
         auto_collapse: bool = True,
+        auto_hide_after_action: bool = True,
+        compact_toolbars: bool = False,
         event_bus: EventBus | None = None,
         voice_reply_enabled: bool = False,
         voice_tts: VoiceTTSWatcher | None = None,
@@ -839,9 +851,13 @@ class SidekickDrawer(QWidget):
         self._voice_reply_enabled = bool(voice_reply_enabled)
         self._voice_tts = voice_tts
         self._interaction_mode = "voice" if str(default_interaction_mode).lower() == "voice" else "text"
+        self._auto_hide_after_action = bool(auto_hide_after_action)
+        self._compact_toolbars = bool(compact_toolbars)
         self._shared_mic_apps: list[str] = []
         self._auto_readout = False
         self._task_cards: dict[str, TaskProgressCard] = {}
+        self._proposal_cards: dict[str, ActionConfirmationCard] = {}
+        self._active_proposal_id: str | None = None
         self._hold_voice_active = False
         self._voice_listening = False
         self._auto_collapse = auto_collapse
@@ -853,6 +869,10 @@ class SidekickDrawer(QWidget):
         self._active_nav_id = "assistant"
         self._nav_expanded = width_px >= 520
         self._trace_expanded = False
+        self._tools_expanded = False
+        self._collapse_guard_until: float = 0.0
+        self._latest_research_card: QWidget | None = None
+        self._turn_anchor_widget: QWidget | None = None
         self._drag_offset: QPoint | None = None
         self._nav_anim: QPropertyAnimation | None = None
         self._trace_anim: QPropertyAnimation | None = None
@@ -1137,7 +1157,7 @@ class SidekickDrawer(QWidget):
         )
         main = QVBoxLayout(right_pane)
         main.setContentsMargins(6, 4, 6, 4)
-        main.setSpacing(10)
+        main.setSpacing(6)
 
         # Top Control Bar (Row 1: Title + Pill Controls)
         # Top Control Bar (Row 1: Title + Mode Selector + Window Controls — never crowds even at 360px)
@@ -1379,6 +1399,35 @@ class SidekickDrawer(QWidget):
         trace_body_lay.addWidget(self._trace_label)
         trace_vbox.addWidget(self._trace_container)
         main.addWidget(trace_wrapper)
+
+        # Collapsible Quick Tools Row (keeps Gmail / GitHub / Files bars out of the way so chat stays spacious)
+        self._tools_toggle_bar = QFrame()
+        self._tools_toggle_bar.setObjectName("QuickToolsToggleBar")
+        self._tools_toggle_bar.setFixedHeight(28)
+        self._tools_toggle_bar.setStyleSheet(
+            "#QuickToolsToggleBar { background: #141518; border: 1px solid #26272D; border-radius: 9px; }"
+        )
+        tt_row = QHBoxLayout(self._tools_toggle_bar)
+        tt_row.setContentsMargins(9, 0, 7, 0)
+        tt_row.setSpacing(6)
+
+        tt_lbl = QLabel("Quick Tools · Gmail · GitHub · Files")
+        tt_lbl.setStyleSheet(f"{_ui_font_rule()} color: #8E9099; font-size: 10.5px; font-weight: 500;")
+        tt_row.addWidget(tt_lbl)
+        tt_row.addStretch()
+
+        self._tools_toggle_btn = QPushButton("Show ▾")
+        self._tools_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tools_toggle_btn.setFixedHeight(20)
+        self._tools_toggle_btn.setStyleSheet(
+            f"QPushButton {{ {_ui_font_rule()} background: #1C1D20; color: #A1A1AA; border: 1px solid #303135; "
+            "border-radius: 6px; padding: 0 8px; font-size: 10px; font-weight: 500; }"
+            "QPushButton:hover { background: #292A2D; color: #F3F3F3; border-color: #4C7DFF; }"
+        )
+        self._tools_toggle_btn.clicked.connect(self._toggle_quick_tools)
+        tt_row.addWidget(self._tools_toggle_btn)
+        self._tools_toggle_bar.setVisible(False)
+        main.addWidget(self._tools_toggle_bar)
 
         # Compact Gmail Integration Strip (Connect Gmail / Test Connection / Inbox / Disconnect)
         self._gmail_bar = QFrame()
@@ -1657,6 +1706,16 @@ class SidekickDrawer(QWidget):
         self._fs_bar.setVisible(fs_agent is not None)
         main.addWidget(self._fs_bar)
 
+        # Clean Gemini-style Animated Voice Stage (shown only in Voice Mode — zero clutter!)
+        self._voice_stage = VoiceModeStage()
+        self._voice_stage.orb_clicked.connect(self._on_voice_orb_clicked)
+        self._voice_stage.switch_to_text_requested.connect(
+            lambda: self.set_interaction_mode("text", emit_signal=True)
+        )
+        self._voice_stage.decision_requested.connect(self._on_voice_stage_decision)
+        self._voice_stage.setVisible(self._interaction_mode == "voice")
+        main.addWidget(self._voice_stage)
+
         # Scrollable Chat & Cards Feed
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -1668,8 +1727,7 @@ class SidekickDrawer(QWidget):
         self._feed_widget.setStyleSheet("background: transparent;")
         self._feed_layout = QVBoxLayout(self._feed_widget)
         self._feed_layout.setContentsMargins(2, 2, 6, 4)
-        self._feed_layout.setSpacing(10)
-        self._feed_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self._feed_layout.setSpacing(8)
         self._feed_layout.addStretch()
 
         self._scroll.setWidget(self._feed_widget)
@@ -1771,11 +1829,6 @@ class SidekickDrawer(QWidget):
         self._set_active_nav("assistant")
         self._refresh_interaction_mode_styles()
         self._refresh_capture_badges()
-        self._append_bubble(
-            "Sidekick",
-            "Hey! I'm Sidekick. Tell me in plain English what you'd like to do — like `open youtube in brave`, `play blinding lights on spotify`, `find plan`, or `check my git changes`.",
-            is_user=False,
-        )
         self._append_welcome_message()
 
     @staticmethod
@@ -1810,6 +1863,8 @@ class SidekickDrawer(QWidget):
 
     def clear_conversation(self) -> None:
         """Clear the chat feed, reset coordinator turn memory if supported, and restore starter chips."""
+        self._turn_anchor_widget = None
+        self._latest_research_card = None
         while self._feed_layout.count() > 1:
             item = self._feed_layout.takeAt(0)
             if item is not None:
@@ -2194,6 +2249,103 @@ class SidekickDrawer(QWidget):
                 if is_voice
                 else "Ask Sidekick anything, or type /help..."
             )
+        # Keep Voice Mode ultra-clean and uncluttered (hide dense toolbar strips in Voice Mode)
+        if hasattr(self, "_voice_stage"):
+            self._voice_stage.setVisible(is_voice)
+            if is_voice:
+                self._voice_stage.set_voice_status(
+                    "listening",
+                    "Voice Mode · Listening...",
+                    "Speak any coding, file, GitHub, Gmail, or app command hands-free.",
+                )
+            else:
+                self._voice_stage.orb.stop_animation()
+                self._voice_stage.set_confirmation_prompt(None)
+        self._refresh_tool_strips_visibility()
+
+    def _toggle_quick_tools(self) -> None:
+        self._tools_expanded = not self._tools_expanded
+        self._refresh_tool_strips_visibility()
+
+    def _refresh_tool_strips_visibility(self) -> None:
+        """Keep single-plugin strips visible while collapsing multi-plugin stacks behind Quick Tools for spacious chat."""
+        is_voice = self._interaction_mode == "voice"
+        reg = getattr(self._coordinator, "_registry", None)
+        has_gm = bool(reg is not None and reg.get_agent("gmail") is not None)
+        has_gh = bool(reg is not None and reg.get_agent("github") is not None)
+        has_fs = bool(reg is not None and reg.get_agent("filesystem") is not None)
+        active_count = int(has_gm) + int(has_gh) + int(has_fs)
+
+        if is_voice or active_count == 0:
+            if hasattr(self, "_tools_toggle_bar"):
+                self._tools_toggle_bar.setVisible(False)
+            if hasattr(self, "_gmail_bar"):
+                self._gmail_bar.setVisible(False)
+            if hasattr(self, "_github_bar"):
+                self._github_bar.setVisible(False)
+            if hasattr(self, "_fs_bar"):
+                self._fs_bar.setVisible(False)
+            return
+
+        if not self._compact_toolbars or active_count == 1:
+            if hasattr(self, "_tools_toggle_bar"):
+                self._tools_toggle_bar.setVisible(False)
+            if hasattr(self, "_gmail_bar"):
+                self._gmail_bar.setVisible(has_gm)
+            if hasattr(self, "_github_bar"):
+                self._github_bar.setVisible(has_gh)
+            if hasattr(self, "_fs_bar"):
+                self._fs_bar.setVisible(has_fs)
+            return
+
+        # 2+ tool strips enabled (live desktop): keep behind sleek single-line toggle by default for eye-level chat
+        if hasattr(self, "_tools_toggle_bar"):
+            self._tools_toggle_bar.setVisible(True)
+            self._tools_toggle_btn.setText("Hide ▴" if self._tools_expanded else "Show ▾")
+        if hasattr(self, "_gmail_bar"):
+            self._gmail_bar.setVisible(has_gm and self._tools_expanded)
+        if hasattr(self, "_github_bar"):
+            self._github_bar.setVisible(has_gh and self._tools_expanded)
+        if hasattr(self, "_fs_bar"):
+            self._fs_bar.setVisible(has_fs and self._tools_expanded)
+
+    def _on_voice_orb_clicked(self) -> None:
+        if self._voice_tts is not None and self._voice_tts.is_speaking:
+            self._voice_tts.stop_speaking()
+            self._voice_stage.set_voice_status("listening", "Voice Mode · Listening...", "Speech interrupted.")
+            return
+        if self._interaction_mode != "voice":
+            self.set_interaction_mode("voice", emit_signal=True)
+        else:
+            self._talk_btn.click()
+
+    def _on_voice_stage_decision(self, approved: bool) -> None:
+        if self._active_proposal_id:
+            aid = self._active_proposal_id
+            card = self._proposal_cards.get(aid)
+            if card is not None:
+                card.set_resolved(approved)
+            self._active_proposal_id = None
+            self._voice_stage.set_confirmation_prompt(None)
+            self._on_proposal_decided(aid, approved)
+        else:
+            self.submit_text("yes allow" if approved else "no don't allow")
+
+    def update_live_audio_level(self, level: float, state: str) -> None:
+        """Drive the Animated Voice Orb smoothly from real-time microphone RMS telemetry."""
+        if not hasattr(self, "_voice_stage"):
+            return
+        self._voice_stage.orb.set_audio_level(level)
+        if self._active_proposal_id:
+            return
+        if state == "hearing_speech":
+            self._voice_stage.set_voice_status("hearing_speech", "Hearing you...", "")
+        elif state == "thinking":
+            self._voice_stage.set_voice_status("thinking", "Understanding & running...", "")
+        elif state == "speaking":
+            self._voice_stage.set_voice_status("speaking", "Speaking... (tap orb to stop)", "")
+        elif state == "listening" and self._interaction_mode == "voice":
+            self._voice_stage.set_voice_status("listening", "Voice Mode · Listening...", "")
 
     def set_interaction_mode(self, mode: str, *, emit_signal: bool = False) -> None:
         normalized = "voice" if str(mode).strip().lower() == "voice" else "text"
@@ -2335,19 +2487,158 @@ class SidekickDrawer(QWidget):
         self._input.clear()
         self.submit_text(text)
 
+    def suppress_auto_collapse_for(self, seconds: float = 2.0) -> None:
+        """Prevent transient Windows focus/activation jitter from hiding the drawer immediately on reveal."""
+        self._collapse_guard_until = max(
+            self._collapse_guard_until,
+            time.monotonic() + max(0.1, float(seconds)),
+        )
+
+    def _has_research_agent(self) -> bool:
+        reg = getattr(self._coordinator, "_registry", None)
+        if reg is None or not hasattr(reg, "resolve_intent"):
+            return False
+        return reg.resolve_intent("research_summarize") is not None
+
+    def _ensure_research_note_file(self, note_path: str, title: str, markdown_text: str) -> Path:
+        if note_path:
+            existing = Path(note_path)
+            if existing.is_file():
+                return existing
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", (title or "research_notes")).strip("_")[:48] or "research_notes"
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        notes_dir = Path("D:\\Sidekick Notes") if Path("D:\\").is_dir() else (Path.home() / "Documents" / "Sidekick Notes")
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        out = notes_dir / f"{stamp}_{slug}.md"
+        out.write_text(markdown_text, encoding="utf-8")
+        return out
+
+    def _on_open_research_in_notes(self, note_path: str, title: str, markdown_text: str) -> None:
+        """Open the auto-saved full research summary directly in the user's Notes / Markdown app (Notepad fallback)."""
+        try:
+            dest = self._ensure_research_note_file(note_path, title, markdown_text)
+            if sys.platform == "win32":
+                try:
+                    os.startfile(str(dest))  # noqa: S606
+                except OSError:
+                    subprocess.Popen(["notepad.exe", str(dest)])  # noqa: S603, S607
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
+            self._set_trace_text(f"Opened full notes: {dest}")
+        except Exception as exc:
+            self._set_trace_text(f"Could not open notes: {exc}")
+
+    def _on_open_research_in_platform(
+        self,
+        platform: str,
+        note_path: str,
+        source_url: str,
+        title: str,
+        markdown_text: str,
+    ) -> None:
+        """Hand off full research notes seamlessly to NotebookLM, Google Docs, Notion, Notepad, or VS Code."""
+        plat = (platform or "").strip().lower()
+        try:
+            if plat == "notebooklm":
+                clip_parts = [f"Title: {title}"]
+                if source_url:
+                    clip_parts.append(f"Source URL: {source_url}")
+                clip_parts.append("")
+                clip_parts.append(markdown_text)
+                pyperclip.copy("\n".join(clip_parts))
+                QDesktopServices.openUrl(QUrl("https://notebooklm.google.com/"))
+                self._set_trace_text("Copied full notes & URL — opening Google NotebookLM (paste as source)")
+                return
+            if plat == "google_docs":
+                pyperclip.copy(markdown_text)
+                QDesktopServices.openUrl(QUrl("https://docs.new"))
+                self._set_trace_text("Copied full notes — opening Google Docs (Ctrl+V to paste)")
+                return
+            if plat == "notion":
+                pyperclip.copy(markdown_text)
+                QDesktopServices.openUrl(QUrl("https://www.notion.so/"))
+                self._set_trace_text("Copied full notes — opening Notion (Ctrl+V to paste)")
+                return
+            dest = self._ensure_research_note_file(note_path, title, markdown_text)
+            if plat == "notepad":
+                subprocess.Popen(["notepad.exe", str(dest)])  # noqa: S603, S607
+                self._set_trace_text(f"Opened in Notepad: {dest.name}")
+            elif plat == "vscode":
+                subprocess.Popen(["cmd", "/c", "code", str(dest)])  # noqa: S603, S607
+                self._set_trace_text(f"Opened in VS Code: {dest.name}")
+            elif plat == "reveal":
+                subprocess.Popen(["explorer.exe", f"/select,{dest}"])  # noqa: S603, S607
+                self._set_trace_text(f"Revealed in Explorer: {dest}")
+            else:
+                self._on_open_research_in_notes(str(dest), title, markdown_text)
+        except Exception as exc:
+            self._set_trace_text(f"Could not export to {plat}: {exc}")
+
+    def _on_research_followup(self, prefill: str) -> None:
+        self._input.setText(prefill)
+        self._input.setFocus()
+        self._input.setCursorPosition(len(prefill))
+
+    def _on_save_research_notes(self, title: str, markdown_text: str) -> None:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", (title or "research_notes")).strip("_")[:48] or "research_notes"
+        default_dir = "D:\\winterintern" if Path("D:\\winterintern").is_dir() else ("D:\\" if Path("D:\\").is_dir() else str(Path.home()))
+        default_file = str(Path(default_dir) / f"{slug}_notes.md")
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Research Notes",
+            default_file,
+            "Markdown Files (*.md);;Text Files (*.txt)",
+        )
+        if not chosen or not chosen.strip():
+            return
+        dest = Path(chosen.strip()).resolve()
+        blocked_prefixes = ("c:\\windows", "c:\\program files", "c:\\programdata")
+        if str(dest).lower().startswith(blocked_prefixes):
+            self._append_bubble(
+                "Sidekick",
+                f"Blocked saving to protected Windows system path `{dest}`. Please choose a folder on `D:\\` or your user folder.",
+                is_user=False,
+                is_error=True,
+            )
+            return
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(markdown_text, encoding="utf-8")
+            self._append_bubble(
+                "Sidekick",
+                f"Saved Visual RAG research notes to `{dest}`.",
+                is_user=False,
+            )
+        except OSError as exc:
+            self._append_bubble(
+                "Sidekick",
+                f"Could not save notes to `{dest}`: {exc}",
+                is_user=False,
+                is_error=True,
+            )
+
     def submit_text(self, text: str, trigger: str = "chat") -> None:
         """Submit user text or command to the coordinator on a worker thread."""
         if self._voice_tts is not None:
             self._voice_tts.stop_speaking()
+        self._turn_anchor_widget = None
         self._append_bubble("You", text, is_user=True)
         mode = RoutingMode(self._mode_combo.currentText())
+        is_stealth = self._has_research_agent() and looks_like_research_request(text)
         event = AgentEvent(
             trigger=trigger,  # type: ignore[arg-type]
             text=text,
             mode=mode,
             target_hwnd=self._target_hwnd,
-            metadata=self._build_metadata(),
+            metadata=self._build_metadata({"stealth_research": True} if is_stealth else None),
         )
+        if is_stealth:
+            self.stealth_research_started.emit()
+            if _animations_enabled():
+                QTimer.singleShot(220, lambda ev=event: self._run_worker(event=ev))
+            else:
+                self._run_worker(event=event)
+            return
         self._run_worker(event=event)
 
     def trigger_snap(self, target_hwnd: int | None = None) -> None:
@@ -2536,19 +2827,60 @@ class SidekickDrawer(QWidget):
                 if str(c).strip()
             ]
 
-        self._append_bubble(
-            "Sidekick",
-            resp.message,
-            is_user=False,
-            is_error=not resp.ok,
-            response=resp,
-            quick_chips=chip_pairs,
+        research_res = resp.metadata.get("research_result") if isinstance(resp.metadata, dict) else None
+        is_stealth_ready = bool(
+            isinstance(resp.metadata, dict)
+            and resp.metadata.get("stealth_notify_ready")
+            and isinstance(research_res, dict)
         )
+
+        self._turn_anchor_widget = None
+        if isinstance(research_res, dict):
+            rcard = ResearchSummaryCard(research_res)
+            rcard.command_requested.connect(self.submit_text)
+            rcard.followup_requested.connect(self._on_research_followup)
+            rcard.save_notes_requested.connect(self._on_save_research_notes)
+            rcard.open_notes_requested.connect(self._on_open_research_in_notes)
+            rcard.open_platform_requested.connect(self._on_open_research_in_platform)
+            self._latest_research_card = rcard
+            self._turn_anchor_widget = rcard
+            self._insert_widget(rcard, auto_scroll=False)
+        else:
+            anchor = self._append_bubble(
+                "Sidekick",
+                resp.message,
+                is_user=False,
+                is_error=not resp.ok,
+                response=resp,
+                quick_chips=chip_pairs,
+                auto_scroll=False,
+            )
+            self._turn_anchor_widget = anchor
 
         if resp.proposal is not None:
             card = ActionConfirmationCard(resp.proposal)
             card.decided.connect(self._on_proposal_decided)
+            self._proposal_cards[resp.proposal.action_id] = card
+            self._active_proposal_id = resp.proposal.action_id
             self._insert_widget(card)
+            self._voice_stage.set_confirmation_prompt(
+                f"Do you really want to allow: {resp.proposal.summary}? Say 'Yes, allow' or 'No'."
+            )
+        else:
+            resolved_aid = resp.metadata.get("resolved_action_id") if isinstance(resp.metadata, dict) else None
+            if resolved_aid:
+                card = self._proposal_cards.pop(str(resolved_aid), None)
+                if card is not None:
+                    card.set_resolved(bool(resp.metadata.get("resolved_approved", False)))
+                if self._active_proposal_id == str(resolved_aid):
+                    self._active_proposal_id = None
+                    self._voice_stage.set_confirmation_prompt(None)
+
+        kb_matches = resp.metadata.get("kb_matches") if isinstance(resp.metadata, dict) else None
+        if isinstance(kb_matches, list) and kb_matches:
+            kb_card = VisualKBCard(kb_matches)
+            kb_card.command_requested.connect(self.submit_text)
+            self._insert_widget(kb_card)
 
         if resp.prompt_card_text:
             kb_cand = resp.metadata.get("visual_kb_candidate") if isinstance(resp.metadata, dict) else None
@@ -2677,6 +3009,12 @@ class SidekickDrawer(QWidget):
         if isinstance(progress, dict):
             self.update_task_progress(progress)
 
+        if isinstance(resp.metadata, dict) and resp.metadata.get("set_routing_mode") in {"auto", "local", "cloud"}:
+            target_rm = str(resp.metadata["set_routing_mode"])
+            r_idx = self._mode_combo.findText(target_rm)
+            if r_idx >= 0 and self._mode_combo.currentIndex() != r_idx:
+                self._mode_combo.setCurrentIndex(r_idx)
+
         if isinstance(resp.metadata, dict) and resp.metadata.get("set_interaction_mode") in {"voice", "text"}:
             target_imode = str(resp.metadata["set_interaction_mode"])
             self.set_interaction_mode(target_imode, emit_signal=True)
@@ -2686,6 +3024,19 @@ class SidekickDrawer(QWidget):
                 self._voice_tts.stop_speaking()
             return
 
+        if self._interaction_mode == "voice":
+            if resp.proposal is not None:
+                self._voice_stage.set_confirmation_prompt(
+                    f"Do you really want to allow: {resp.proposal.summary}? Say 'Yes, allow' or 'No'."
+                )
+            else:
+                short_reply = " ".join((resp.message or "").split())
+                self._voice_stage.set_voice_status(
+                    "listening",
+                    "Voice Mode · Ready",
+                    short_reply if len(short_reply) <= 135 else short_reply[:132] + "...",
+                )
+
         request_trigger = str(resp.metadata.get("_request_trigger") or "") if isinstance(resp.metadata, dict) else ""
         should_speak = (
             self._interaction_mode == "voice"
@@ -2693,7 +3044,44 @@ class SidekickDrawer(QWidget):
             or self._auto_readout
         )
         if should_speak and self._voice_tts is not None:
-            self._voice_tts.speak(resp.message)
+            if is_stealth_ready:
+                t_head = str(
+                    resp.metadata.get("toast_headline")
+                    or "Hey, your research summary is ready!"
+                )
+                self._voice_tts.speak(f"{t_head} Click the pop-out whenever you want to open it.")
+            else:
+                spoken_override = (
+                    str(resp.metadata.get("spoken_confirm_prompt") or "")
+                    if isinstance(resp.metadata, dict)
+                    else ""
+                )
+                self._voice_tts.speak(spoken_override or resp.message)
+
+        if is_stealth_ready:
+            self.research_ready.emit(resp)
+
+        # Position the viewport at human eye level (top of new reply / ResearchSummaryCard, never past it!)
+        if self._turn_anchor_widget is not None:
+            self.scroll_widget_to_eye_level(self._turn_anchor_widget)
+
+        self.response_received.emit(resp)
+
+        # Smart Auto-Collapse after external launch/open actions so Sidekick never blocks your browser/IDE
+        if (
+            self._auto_hide_after_action
+            and not self._pinned
+            and resp.ok
+            and resp.proposal is None
+            and isinstance(resp.metadata, dict)
+            and resp.metadata.get("auto_collapse_hint")
+            and self.isVisible()
+        ):
+            QTimer.singleShot(850, self._auto_collapse_if_unpinned)
+
+    def _auto_collapse_if_unpinned(self) -> None:
+        if not self._pinned and self.isVisible() and not self._active_proposal_id:
+            self.collapse_requested.emit()
 
     def _on_proposal_decided(self, action_id: str, approved: bool) -> None:
         self._run_worker(confirm=(action_id, approved))
@@ -2707,7 +3095,8 @@ class SidekickDrawer(QWidget):
         is_error: bool = False,
         response: AgentResponse | None = None,
         quick_chips: list[tuple[str, str]] | None = None,
-    ) -> None:
+        auto_scroll: bool = True,
+    ) -> QWidget:
         wrapper = QWidget()
         wrapper.setStyleSheet("background: transparent;")
         wrap_lay = QHBoxLayout(wrapper)
@@ -2838,31 +3227,67 @@ class SidekickDrawer(QWidget):
             vbox.addLayout(meta_row)
 
         wrap_lay.addWidget(bubble, 1)
-        self._insert_widget(wrapper)
+        self._insert_widget(wrapper, auto_scroll=auto_scroll)
+        return wrapper
 
-    def _scroll_to_bottom(self) -> None:
+    def _animate_scroll_to(self, target: int, *, animate: bool = True) -> None:
         sb = self._scroll.verticalScrollBar()
-        target = sb.maximum()
-        if not _animations_enabled() or not self.isVisible() or abs(target - sb.value()) <= 6:
-            sb.setValue(target)
-            return
+        clamped = max(0, min(int(target), sb.maximum()))
         if self._scroll_anim is not None:
             self._scroll_anim.stop()
+            self._scroll_anim = None
+        if not animate or not _animations_enabled() or not self.isVisible() or abs(clamped - sb.value()) <= 6:
+            sb.setValue(clamped)
+            return
         anim = QPropertyAnimation(sb, b"value", self)
         anim.setDuration(140)
         anim.setStartValue(sb.value())
-        anim.setEndValue(target)
+        anim.setEndValue(clamped)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._scroll_anim = anim
         anim.start()
 
-    def _insert_widget(self, widget: QWidget) -> None:
+    def _scroll_to_bottom(self) -> None:
+        sb = self._scroll.verticalScrollBar()
+        self._animate_scroll_to(sb.maximum(), animate=True)
+
+    def scroll_widget_to_eye_level(self, widget: QWidget | None, *, animate: bool = True) -> None:
+        """Keep the TOP of Sidekick's newest reply or summary card at human eye level (zero upward scrolling)."""
+        if widget is None:
+            self._scroll_to_bottom()
+            return
+
+        def _apply() -> None:
+            try:
+                if widget.parent() is None:
+                    return
+                self._feed_layout.activate()
+                self._feed_widget.adjustSize()
+                sb = self._scroll.verticalScrollBar()
+                wy = widget.y()
+                # Place the top of the new card/bubble near the top of the viewport if scrolling to bottom would clip it
+                if sb.maximum() > max(0, wy - 10):
+                    target = max(0, wy - 10)
+                else:
+                    target = sb.maximum()
+                self._animate_scroll_to(target, animate=animate)
+            except RuntimeError:
+                pass
+
+        if not _animations_enabled() or not animate:
+            _apply()
+        if _animations_enabled():
+            QTimer.singleShot(25, _apply)
+
+    def _insert_widget(self, widget: QWidget, *, auto_scroll: bool = True) -> None:
         widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         idx = max(0, self._feed_layout.count() - 1)
         self._feed_layout.insertWidget(idx, widget)
-        sb = self._scroll.verticalScrollBar()
-        sb.setValue(sb.maximum())
-        QTimer.singleShot(0, lambda: sb.setValue(sb.maximum()))
+        if not auto_scroll:
+            return
+        if self._turn_anchor_widget is not None:
+            self.scroll_widget_to_eye_level(self._turn_anchor_widget)
+            return
         if not _animations_enabled():
             sb = self._scroll.verticalScrollBar()
             sb.setValue(sb.maximum())
@@ -2949,6 +3374,7 @@ class SidekickDrawer(QWidget):
             event.type() == QEvent.Type.ActivationChange
             and self._auto_collapse
             and not self._pinned
+            and time.monotonic() >= self._collapse_guard_until
             and not self.isActiveWindow()
             and QApplication.activePopupWidget() is None
         ):
@@ -2957,13 +3383,15 @@ class SidekickDrawer(QWidget):
 
 
 class _MicHealthBridge(QObject):
-    """Thread-safe Qt signal relay for background startup mic verification."""
+    """Thread-safe Qt signal relay for background startup mic verification and live voice telemetry."""
 
     checked = Signal(object, list)
+    audio_level = Signal(float, str)
+    tts_state = Signal(bool)
 
 
 class SidekickShell:
-    """Coordinates FloatingPill, SidekickDrawer positioning, HWND tracking, and System Tray."""
+    """Coordinates FloatingPill, FloatingVoiceOverlay, SidekickDrawer, HWND tracking, and System Tray."""
 
     def __init__(
         self,
@@ -2978,12 +3406,20 @@ class SidekickShell:
         self._audit_log_path = Path(audit_log_path) if audit_log_path else None
         self._config_path = Path(config_path) if config_path else None
         self._voice_reply_enabled = bool(ui_cfg.get("voice_reply_enabled", False))
-        self._voice_tts = VoiceTTSWatcher()
+        self._mic_health_bridge = _MicHealthBridge()
+        self._voice_tts = VoiceTTSWatcher(
+            on_state_change=lambda speaking: self._mic_health_bridge.tts_state.emit(speaking)
+        )
 
         self._pill = FloatingPill()
-        self._mic_health_bridge = _MicHealthBridge()
+        self._voice_overlay = FloatingVoiceOverlay()
+        self._research_toast = ResearchReadyToast()
+        self._stealth_research_active = False
         self._mic_health_bridge.checked.connect(self._apply_mic_health_to_ui)
+        self._mic_health_bridge.audio_level.connect(self._on_live_audio_level)
+        self._mic_health_bridge.tts_state.connect(self._on_tts_state_changed)
         self._ensure_mic_on_launch = bool(ui_cfg.get("ensure_mic_on_launch", True))
+        self._auto_start_ollama = bool(ui_cfg.get("auto_start_ollama", False))
         self._default_interaction_mode = str(ui_cfg.get("default_interaction_mode", "text")).lower()
         self._drawer = SidekickDrawer(
             coordinator=coordinator,
@@ -2992,15 +3428,37 @@ class SidekickShell:
             default_mode=str(ui_cfg.get("default_mode", "auto")),
             default_interaction_mode=self._default_interaction_mode,
             auto_collapse=bool(ui_cfg.get("auto_collapse", True)),
+            auto_hide_after_action=bool(ui_cfg.get("auto_hide_after_action", True)),
+            compact_toolbars=bool(ui_cfg.get("compact_toolbars", False)),
             event_bus=event_bus,
             voice_reply_enabled=self._voice_reply_enabled,
             voice_tts=self._voice_tts,
         )
-        # Attach TTS speaker-echo guard onto WakeWordWatcher so Sidekick never hears its own speech
+        # Attach TTS speaker-echo guard + live audio-level orb telemetry onto Voice triggers
         reg = getattr(coordinator, "_registry", None)
         wake_trig = reg.get_trigger("wake_word") if (reg is not None and hasattr(reg, "get_trigger")) else None
-        if wake_trig is not None and hasattr(wake_trig, "_is_speaking_fn"):
-            wake_trig._is_speaking_fn = lambda: self._voice_tts.is_speaking
+        if wake_trig is not None:
+            if hasattr(wake_trig, "_is_speaking_fn"):
+                wake_trig._is_speaking_fn = lambda: self._voice_tts.is_speaking
+            if hasattr(wake_trig, "set_audio_level_callback"):
+                wake_trig.set_audio_level_callback(
+                    lambda lvl, st: self._mic_health_bridge.audio_level.emit(lvl, st)
+                )
+        ptt_trig = reg.get_trigger("voice_ptt") if (reg is not None and hasattr(reg, "get_trigger")) else None
+        if ptt_trig is not None and hasattr(ptt_trig, "set_audio_level_callback"):
+            ptt_trig.set_audio_level_callback(
+                lambda lvl, st: self._mic_health_bridge.audio_level.emit(lvl, st)
+            )
+
+        self._voice_overlay.orb_clicked.connect(self._drawer._on_voice_orb_clicked)
+        self._voice_overlay.expand_drawer_requested.connect(self.toggle_drawer)
+        self._voice_overlay.switch_to_text_requested.connect(lambda: self.set_interaction_mode("text"))
+        self._voice_overlay.decision_requested.connect(self._drawer._on_voice_stage_decision)
+        self._drawer.response_received.connect(self._on_drawer_response_for_overlay)
+        self._drawer.stealth_research_started.connect(self.hide_all_for_research)
+        self._drawer.research_ready.connect(self._on_research_ready)
+        self._research_toast.open_requested.connect(self._on_research_toast_opened)
+        self._research_toast.dismissed.connect(self._on_research_toast_dismissed)
 
         self._on_quit = on_quit_callback
         self._tray: QSystemTrayIcon | None = None
@@ -3060,18 +3518,129 @@ class SidekickShell:
         return self._drawer
 
     @property
+    def research_toast(self) -> ResearchReadyToast:
+        return self._research_toast
+
+    @property
     def last_external_hwnd(self) -> int | None:
         return self._last_external_hwnd
 
     def _own_hwnds(self) -> set[int]:
         hwnds: set[int] = set()
-        for widget in (self._pill, self._drawer):
+        for widget in (self._pill, self._drawer, self._voice_overlay, self._research_toast):
             try:
                 if widget.internalWinId():
                     hwnds.add(int(widget.winId()))
             except Exception:
                 pass
         return hwnds
+
+    def _on_live_audio_level(self, level: float, state: str) -> None:
+        self._drawer.update_live_audio_level(level, state)
+        if self._voice_overlay.isVisible():
+            self._voice_overlay.set_audio_level(level)
+            if not self._drawer._active_proposal_id:
+                if state == "hearing_speech":
+                    self._voice_overlay.set_status("hearing_speech", "Hearing you...")
+                elif state == "thinking":
+                    self._voice_overlay.set_status("thinking", "Understanding & running...")
+                elif state == "listening":
+                    self._voice_overlay.set_status("listening", "Sidekick Voice · Listening...")
+
+    def _on_tts_state_changed(self, speaking: bool) -> None:
+        if speaking:
+            self._drawer.update_live_audio_level(0.55, "speaking")
+            if self._voice_overlay.isVisible():
+                self._voice_overlay.set_status("speaking", "Speaking... (tap orb to stop)")
+        elif self._drawer.interaction_mode == "voice":
+            if self._drawer._active_proposal_id:
+                self._drawer._voice_stage.orb.set_state("confirming")
+                if self._voice_overlay.isVisible():
+                    self._voice_overlay.orb.set_state("confirming")
+            else:
+                self._drawer.update_live_audio_level(0.0, "listening")
+                if self._voice_overlay.isVisible():
+                    self._voice_overlay.set_status("listening", "Sidekick Voice · Listening...")
+
+    def hide_all_for_research(self) -> None:
+        """Stealth mode: remove every Sidekick surface from screen while background Visual RAG runs."""
+        self._stealth_research_active = True
+        self._drawer.hide()
+        self._pill.hide()
+        self._voice_overlay.hide()
+        self._voice_overlay.orb.stop_animation()
+        self._research_toast.hide()
+
+    def _on_research_ready(self, resp: AgentResponse) -> None:
+        """Pop out the attention-seeking ResearchReadyToast instead of abruptly blocking the screen."""
+        self._stealth_research_active = False
+        if self._drawer._pinned and self._drawer.isVisible():
+            self._pill.show()
+            self._pill.ensure_on_screen()
+            QTimer.singleShot(30, self._drawer._scroll_to_bottom)
+            return
+        self._drawer.hide()
+        self._pill.hide()
+        self._voice_overlay.hide()
+        self._voice_overlay.orb.stop_animation()
+        self._research_toast.show_research_ready(resp, play_chime=True)
+
+    def _on_research_toast_opened(self, _resp: AgentResponse) -> None:
+        """Gracefully restore Sidekick Sidebar focused on the newly generated ResearchSummaryCard at eye level."""
+        self._stealth_research_active = False
+        self._drawer.suppress_auto_collapse_for(2.5)
+        self._pill.show()
+        self._pill.ensure_on_screen()
+        self._drawer.setWindowOpacity(1.0)
+        self._drawer.show()
+        self._reposition_drawer()
+        self._drawer.raise_()
+        self._drawer.activateWindow()
+        self._sync_voice_overlay_visibility()
+        anchor = self._drawer._latest_research_card or self._drawer._turn_anchor_widget
+        self._drawer.scroll_widget_to_eye_level(anchor, animate=False)
+        if _animations_enabled():
+            QTimer.singleShot(50, lambda a=anchor: self._drawer.scroll_widget_to_eye_level(a, animate=False))
+
+    def _on_research_toast_dismissed(self) -> None:
+        """Restore the unobtrusive floating pill when the user dismisses the research pop-out."""
+        self._stealth_research_active = False
+        self._pill.show()
+        self._pill.ensure_on_screen()
+        self._sync_voice_overlay_visibility()
+
+    def _on_drawer_response_for_overlay(self, resp: AgentResponse) -> None:
+        if isinstance(resp.metadata, dict) and resp.metadata.get("stealth_notify_ready"):
+            return
+        if self._stealth_research_active:
+            # Fail-safe recovery if a stealth research call returned an error without stealth_notify_ready
+            self._stealth_research_active = False
+            self._pill.show()
+            self._pill.ensure_on_screen()
+            if not self._drawer.isVisible():
+                self._drawer.show()
+                self._reposition_drawer()
+        if resp.proposal is not None:
+            self._voice_overlay.set_confirmation(resp.proposal.summary)
+            if self._drawer.interaction_mode == "voice" and not self._drawer.isVisible():
+                self._voice_overlay.position_bottom_right()
+                self._voice_overlay.show()
+        else:
+            self._voice_overlay.set_confirmation(None)
+            if self._voice_overlay.isVisible():
+                self._voice_overlay.set_status("listening", "Sidekick Voice · Ready", resp.message)
+
+    def _sync_voice_overlay_visibility(self) -> None:
+        in_voice = self._drawer.interaction_mode == "voice"
+        if in_voice and not self._drawer.isVisible():
+            self._voice_overlay.position_bottom_right()
+            self._voice_overlay.show()
+            self._voice_overlay.orb.set_state(
+                "confirming" if self._drawer._active_proposal_id else "listening"
+            )
+        else:
+            self._voice_overlay.hide()
+            self._voice_overlay.orb.stop_animation()
 
     def capture_external_hwnd(self, hwnd: int | None = None) -> int | None:
         """Record the foreground Windows HWND if it belongs to a non-Sidekick application."""
@@ -3115,8 +3684,26 @@ class SidekickShell:
         self._pill.ensure_on_screen()
         if _animations_enabled() and self._ensure_mic_on_launch:
             QTimer.singleShot(200, self._verify_startup_mic_access)
+        if _animations_enabled() and self._auto_start_ollama:
+            QTimer.singleShot(400, self._ensure_startup_ollama_daemon)
         if self._default_interaction_mode == "voice":
             QTimer.singleShot(350, lambda: self.set_interaction_mode("voice"))
+
+    def _ensure_startup_ollama_daemon(self) -> None:
+        """Headlessly auto-start local Ollama daemon in the background if port 11434 isn't running yet."""
+        mr = getattr(self._drawer._coordinator, "model_router", None)
+        local_p = getattr(mr, "local_provider", None) if mr is not None else None
+        ensure_fn = getattr(local_p, "ensure_running", None)
+        if not callable(ensure_fn):
+            return
+        cur_mode = self._drawer._mode_combo.currentText()
+        if cur_mode not in {"auto", "local"}:
+            return
+        threading.Thread(
+            target=lambda: ensure_fn(),
+            name="SidekickOllamaWarmup",
+            daemon=True,
+        ).start()
 
     def _verify_startup_mic_access(self) -> None:
         """Verify Windows mic permission & detect concurrent mic apps safely on a worker thread."""
@@ -3176,14 +3763,17 @@ class SidekickShell:
         if self._drawer.isVisible():
             self.hide_drawer()
         else:
+            self._drawer.suppress_auto_collapse_for(0.6)
             self._drawer.show()
             self._reposition_drawer()
             self._drawer.play_open_animation()
             self._drawer.raise_()
             self._drawer.activateWindow()
+            self._sync_voice_overlay_visibility()
 
     def hide_drawer(self) -> None:
         self._drawer.hide()
+        self._sync_voice_overlay_visibility()
 
     def _on_eye_toggled(self, on: bool) -> None:
         self._drawer.set_permission_indicators(eye_on=on)
@@ -3242,6 +3832,7 @@ class SidekickShell:
                     self._drawer._set_trace_text("Text Mode · Microphone off (click Voice or press Alt+Space)")
             except Exception as exc:
                 self._notify_user(f"Voice Mode could not be started: {exc}")
+        self._sync_voice_overlay_visibility()
 
     def handle_wake_detected(self, event: AgentEvent) -> None:
         """Surface wake-word listening state without taking focus from the active app."""
@@ -3267,12 +3858,25 @@ class SidekickShell:
         self.capture_external_hwnd(event.target_hwnd)
         self._drawer.set_voice_listening(False)
         self._pill.set_mic_listening(False)
-        if not self._drawer.isVisible():
-            self._drawer.show()
-            self._reposition_drawer()
         spoken = (event.text or "").strip()
         if not spoken:
             return
+        if self._drawer._has_research_agent() and looks_like_research_request(spoken):
+            self.hide_all_for_research()
+            stealth_ev = event.model_copy(
+                update={"metadata": {**(event.metadata or {}), "stealth_research": True}}
+            )
+            if _animations_enabled():
+                QTimer.singleShot(220, lambda ev=stealth_ev: self._drawer.dispatch_bus_event(ev))
+            else:
+                self._drawer.dispatch_bus_event(stealth_ev)
+            return
+        if self._voice_overlay.isVisible():
+            self._voice_overlay.set_status("thinking", "Running command...", f'"{spoken}"')
+        elif not self._drawer.isVisible():
+            self._drawer.show()
+            self._reposition_drawer()
+        self._drawer._voice_stage.set_voice_status("thinking", "Running command...", f'"{spoken}"')
         self._drawer.dispatch_bus_event(event)
 
     def handle_task_progress_event(self, event: AgentEvent) -> None:
@@ -3401,6 +4005,9 @@ class SidekickShell:
 
     def quit(self) -> None:
         self._voice_tts.stop_speaking()
+        self._voice_overlay.orb.stop_animation()
+        self._voice_overlay.close()
+        self._research_toast.stop_and_close()
         self._focus_timer.stop()
         if self._vram_timer is not None:
             self._vram_timer.stop()

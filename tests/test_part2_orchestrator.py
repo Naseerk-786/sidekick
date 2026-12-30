@@ -484,3 +484,53 @@ def test_build_application_registers_part2_providers(tmp_path: Path) -> None:
     reg, coord, _pol, _aud = build_application(cfg, app_catalog=catalog)
     assert coord.model_router is not None
     assert sorted(reg.list_providers()) == ["ollama", "openai_compatible"]
+
+
+def test_ollama_provider_auto_starts_headless_daemon_and_retries(monkeypatch) -> None:
+    """OllamaProvider auto-launches headless daemon once on port 11434 and never spawns on custom test ports."""
+    launched: list[str] = []
+    daemon_up = {"ready": False}
+
+    def fake_launcher(exe: str) -> None:
+        launched.append(exe)
+        daemon_up["ready"] = True
+
+    def fake_urlopen(req, timeout=5.0):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if not daemon_up["ready"]:
+            import urllib.error
+
+            raise urllib.error.URLError("connection refused")
+        if url.endswith("/api/tags"):
+            return _FakeHTTPResponse({"models": [{"name": "qwen3:4b"}, {"name": "qwen2.5-coder:3b"}]})
+        return _FakeHTTPResponse({"message": {"content": "Auto-started local response."}})
+
+    monkeypatch.setattr("orchestrator.providers.urllib.request.urlopen", fake_urlopen)
+
+    # 1. Auto-start on default localhost:11434 launches once and completes generate()
+    provider = OllamaProvider(
+        base_url="http://127.0.0.1:11434",
+        default_model="qwen3:4b",
+        auto_start=True,
+        auto_start_timeout_sec=3.0,
+        launcher=fake_launcher,
+    )
+    resp = provider.generate(ModelRequest(task_type="chat", prompt="Hello local Ollama"))
+    assert len(launched) == 1
+    assert resp.text == "Auto-started local response."
+    assert resp.model_used == "qwen3:4b"
+    assert resp.is_local is True
+
+    # Subsequent ensure_running() is a fast no-op since daemon is already up
+    assert provider.ensure_running() is True
+    assert len(launched) == 1
+
+    # 2. Non-default port or auto_start=False NEVER spawns a daemon
+    daemon_up["ready"] = False
+    p_custom = OllamaProvider(base_url="http://127.0.0.1:19999", auto_start=True, launcher=fake_launcher)
+    assert p_custom.ensure_running() is False
+    assert len(launched) == 1
+
+    p_disabled = OllamaProvider(base_url="http://127.0.0.1:11434", auto_start=False, launcher=fake_launcher)
+    assert p_disabled.ensure_running() is False
+    assert len(launched) == 1

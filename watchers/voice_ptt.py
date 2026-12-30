@@ -126,6 +126,7 @@ class VoicePTTWatcher(BaseTrigger):
         self._custom_transcribe_fn = transcribe_fn
 
         self._lock = threading.RLock()
+        self._on_audio_level: Callable[[float, str], None] | None = None
         self._model: Any | None = None
         self._model_load_error: str | None = None
         self._recording = False
@@ -161,6 +162,19 @@ class VoicePTTWatcher(BaseTrigger):
         self._mic_armed = bool(armed)
         if not armed:
             self.stop_recording()
+
+    def set_audio_level_callback(self, callback: Callable[[float, str], None] | None) -> None:
+        """Attach a live audio RMS + state callback for the Animated Voice Orb during Talk capture."""
+        self._on_audio_level = callback
+
+    def _emit_audio_level(self, rms: float, state: str) -> None:
+        cb = self._on_audio_level
+        if callable(cb):
+            try:
+                norm = max(0.0, min(1.0, (rms - 0.002) / 0.075))
+                cb(norm, state)
+            except Exception:
+                pass
 
     def stop_recording(self) -> None:
         """Signal any active recording capture to end early and transcribe immediately."""
@@ -287,18 +301,22 @@ class VoicePTTWatcher(BaseTrigger):
                         heard_speech = True
                         trailing_silence = 0
                         chunks.append(mono_16k)
+                        self._emit_audio_level(rms, "hearing_speech")
                     elif heard_speech:
                         chunks.append(mono_16k)
                         trailing_silence += 1
+                        self._emit_audio_level(rms, "hearing_speech")
                         if trailing_silence >= silence_blocks_limit and len(chunks) >= min_speech_blocks:
                             break
                     else:
                         noise_floor = 0.9 * noise_floor + 0.1 * rms
                         pre_roll.append(mono_16k)
+                        self._emit_audio_level(rms * 0.35, "listening")
         except Exception as exc:
             raise RuntimeError(f"Microphone capture failed: {exc}") from exc
         finally:
             self._recording = False
+            self._emit_audio_level(0.0, "thinking")
 
         duration = max(0.0, time.monotonic() - t0)
         if not heard_speech:

@@ -51,6 +51,8 @@ class UIConfig(BaseModel):
     drawer_width: int = Field(default=390, ge=280, le=900)
     drawer_height: int = Field(default=560, ge=320, le=1200)
     auto_collapse: bool = True
+    auto_hide_after_action: bool = True
+    compact_toolbars: bool = False
     default_mode: RoutingMode = RoutingMode.AUTO
     default_interaction_mode: str = "text"
     ensure_mic_on_launch: bool = True
@@ -94,6 +96,8 @@ class Part2OrchestratorConfig(BaseModel):
     cloud_model: str = "gemini-3.5-flash-lite"
     request_timeout_sec: float = Field(default=30.0, ge=2.0, le=180.0)
     keep_alive: str = "2m"
+    auto_start_ollama: bool = True
+    ollama_start_timeout_sec: float = Field(default=10.0, ge=2.0, le=30.0)
 
 
 class Part3VisualConfig(BaseModel):
@@ -186,6 +190,7 @@ class EnabledPluginsConfig(BaseModel):
             "git_tools": True,
             "ui_action": True,
             "code_buddy": False,
+            "research": False,
             "afk_digest": False,
             "gmail": False,
             "github": False,

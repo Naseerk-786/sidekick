@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import mimetypes
 import os
 import re
+import shutil
+import subprocess
+import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from core.contracts import ModelRequest, ModelResponse
 from core.ports import BaseModelProvider
+
+logger = logging.getLogger(__name__)
 
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>\s*", flags=re.I)
@@ -63,7 +71,7 @@ def _history_to_messages(history: list[dict[str, Any]], *, limit: int = 6) -> li
 
 
 class OllamaProvider(BaseModelProvider):
-    """Local Ollama REST provider (/api/chat) with Qwen3 fast-mode and single-slot keep_alive."""
+    """Local Ollama REST provider (/api/chat) with Qwen3 fast-mode, single-slot keep_alive & headless auto-start."""
 
     provider_id = "ollama"
 
@@ -73,17 +81,116 @@ class OllamaProvider(BaseModelProvider):
         default_model: str = "qwen3:4b",
         timeout_sec: float = 30.0,
         keep_alive: str = "2m",
+        *,
+        auto_start: bool = False,
+        auto_start_timeout_sec: float = 10.0,
+        launcher: Callable[[str], Any] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._default_model = default_model
         self._timeout_sec = timeout_sec
         self._keep_alive = keep_alive
+        self._auto_start = bool(auto_start)
+        self._auto_start_timeout_sec = max(2.0, float(auto_start_timeout_sec))
+        self._launcher = launcher
+        self._start_lock = threading.Lock()
+        self._last_start_attempt: float = 0.0
+        self._auto_started_daemon: bool = False
         self._models_cache: list[str] | None = None
         self._models_cached_at: float = 0.0
 
     @property
     def default_model(self) -> str:
         return self._default_model
+
+    @property
+    def auto_start_enabled(self) -> bool:
+        return self._auto_start
+
+    @staticmethod
+    def resolve_ollama_executable() -> str | None:
+        """Locate the local `ollama` CLI binary on PATH or standard Windows install directories."""
+        found = shutil.which("ollama")
+        if found:
+            return found
+        if sys.platform == "win32":
+            candidates = (
+                os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"),
+                os.path.expandvars(r"%ProgramFiles%\Ollama\ollama.exe"),
+                os.path.expandvars(r"%USERPROFILE%\AppData\Local\Programs\Ollama\ollama.exe"),
+            )
+            for cand in candidates:
+                if cand and Path(cand).is_file():
+                    return cand
+        return None
+
+    def _is_local_default_endpoint(self) -> bool:
+        """Only allow headless daemon auto-start for local loopback port 11434."""
+        try:
+            parsed = urllib.parse.urlparse(self._base_url)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            return host in {"127.0.0.1", "localhost", "::1"} and port == 11434
+        except Exception:
+            return False
+
+    def ensure_running(self, *, wait_sec: float | None = None) -> bool:
+        """Ensure the local Ollama daemon is listening on 11434, auto-launching headless `ollama serve` if needed."""
+        if self.is_available():
+            return True
+        if not self._auto_start or not self._is_local_default_endpoint():
+            return False
+
+        budget = self._auto_start_timeout_sec if wait_sec is None else max(1.0, float(wait_sec))
+        with self._start_lock:
+            if self.is_available():
+                return True
+            now = time.monotonic()
+            # Avoid rapid respawn loops if Ollama binary is broken or slow to fail
+            if self._last_start_attempt > 0.0 and (now - self._last_start_attempt) < 12.0:
+                return self.is_available()
+            self._last_start_attempt = now
+
+            exe = self.resolve_ollama_executable()
+            if not exe and self._launcher is None:
+                logger.info("Ollama auto-start skipped: `ollama` binary not found.")
+                return False
+
+            try:
+                if self._launcher is not None:
+                    self._launcher(exe or "ollama")
+                else:
+                    creation_flags = 0
+                    if sys.platform == "win32":
+                        creation_flags = (
+                            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                            | getattr(subprocess, "DETACHED_PROCESS", 0)
+                            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        )
+                    subprocess.Popen(
+                        [exe or "ollama", "serve"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=creation_flags,
+                        close_fds=True,
+                    )
+                self._auto_started_daemon = True
+                logger.info("Auto-launched headless local Ollama daemon (%s serve).", exe or "ollama")
+            except Exception as exc:
+                logger.warning("Failed to auto-launch local Ollama daemon: %s", exc)
+                return False
+
+            deadline = time.monotonic() + budget
+            while time.monotonic() < deadline:
+                if self.is_available():
+                    # Refresh cached model list now that the daemon is online
+                    self._models_cache = None
+                    self._models_cached_at = 0.0
+                    return True
+                time.sleep(0.25)
+
+            return self.is_available()
 
     def list_installed_models(self, *, force: bool = False) -> list[str]:
         """Return installed Ollama model names (cached 15s), or [] when daemon is unreachable."""
@@ -156,6 +263,8 @@ class OllamaProvider(BaseModelProvider):
         model_override: str | None = None,
         force_cpu: bool = False,
     ) -> ModelResponse:
+        if self._auto_start and not self.is_available():
+            self.ensure_running()
         chosen_model = self.resolve_model(model_override or self._default_model)
         system_content = request.system_hint.strip() or _DEFAULT_SYSTEM_PROMPT
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
@@ -195,8 +304,14 @@ class OllamaProvider(BaseModelProvider):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
-            raw_data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
+                raw_data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError:
+            if not (self._auto_start and self.ensure_running()):
+                raise
+            with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
+                raw_data = json.loads(resp.read().decode("utf-8"))
 
         content = str((raw_data.get("message") or {}).get("content", "")).strip()
         clean_text = _strip_think_tags(content) or content

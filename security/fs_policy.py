@@ -250,6 +250,7 @@ class FileAccessPolicy:
         self._private_folders: list[Path] = self._dedup_paths(
             [_norm_path(p) for p in (private_folders or []) if p and p.strip()]
         )
+        self._session_approved_roots: list[Path] = []
         self._appdata_exceptions: list[Path] = self._dedup_paths(
             [_norm_path(p) for p in (approved_appdata_exceptions or []) if p and p.strip()]
         )
@@ -532,6 +533,22 @@ class FileAccessPolicy:
                 matched_rule="level_3_system_or_secret",
             )
 
+        # User-approved session exception for Level 2 folders (never overrides Level 3!)
+        for approved_root in self._session_approved_roots:
+            try:
+                if candidate.is_relative_to(approved_root):
+                    return FilePolicyDecision(
+                        allowed=True,
+                        access_level=AccessLevel.LEVEL_1_ALLOWED,
+                        risk_tier=RiskTier.TIER_0_READ_ONLY,
+                        requires_approval=False,
+                        canonical_path=str(candidate),
+                        reason=f"Session-approved user folder under `{approved_root}`.",
+                        matched_rule="level_2_session_approved",
+                    )
+            except ValueError:
+                continue
+
         # Sensitive user path -> Level 2 Approval Required
         sens, sens_reason = self._is_sensitive_user_path(candidate)
         if sens:
@@ -611,6 +628,23 @@ class FileAccessPolicy:
             reason=f"External or non-standard path `{candidate}` requires explicit approval (Level 2).",
             matched_rule="level_2_unlisted_drive",
         )
+
+    def grant_session_folder_access(self, raw_path: str) -> tuple[bool, str]:
+        """Grant scoped session access for a Level 2 user folder after explicit user confirmation.
+
+        Strictly refuses Level 3 OS system, credential, or secret paths.
+        """
+        dec = self.classify_path(raw_path)
+        if dec.access_level == AccessLevel.LEVEL_3_BLOCKED or not dec.canonical_path:
+            return False, (
+                dec.reason
+                or "Blocked by Level 3 OS & Credential protection — system folders cannot be unlocked."
+            )
+        target = Path(dec.canonical_path)
+        root = target if target.is_dir() else target.parent
+        if root not in self._session_approved_roots:
+            self._session_approved_roots.append(root)
+        return True, f"Session access allowed for `{root}`."
 
     def evaluate(
         self,

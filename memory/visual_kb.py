@@ -47,7 +47,7 @@ class VisualKBEntry(BaseModel):
 
     entry_id: str = Field(default_factory=lambda: uuid4().hex[:12])
     title: str = "Visual Note"
-    kind: Literal["solved_error", "clipboard_snip", "plot_note", "screen_capture"] = "solved_error"
+    kind: Literal["solved_error", "clipboard_snip", "plot_note", "screen_capture", "research_note"] = "solved_error"
     image_path: str = ""
     ocr_text: str = ""
     summary: str = ""

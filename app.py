@@ -21,6 +21,7 @@ from agents.git_tools import GitToolsAgent
 from agents.github_agent import GitHubAgent
 from agents.gmail_agent import GmailAgent
 from agents.pc_search import PCFileSearch
+from agents.research_agent import ResearchAgent
 from agents.semantic_intent_router import (
     LearnedPhraseStore,
     OllamaCPUEmbedder,
@@ -287,6 +288,8 @@ def build_application(
             default_model=p2.general_local_model,
             timeout_sec=p2.request_timeout_sec,
             keep_alive=p2.keep_alive,
+            auto_start=p2.auto_start_ollama,
+            auto_start_timeout_sec=p2.ollama_start_timeout_sec,
         )
         registry.register_provider(local_provider)
 
@@ -354,6 +357,14 @@ def build_application(
             clipboard_watcher=clipboard_watcher,
             model_router=model_router,
             default_root=default_root,
+        )
+    )
+    registry.register_agent(
+        ResearchAgent(
+            audit,
+            screen_watcher=screen_watcher,
+            visual_kb=visual_kb,
+            model_router=model_router,
         )
     )
     registry.register_trigger(screen_watcher)
@@ -614,7 +625,11 @@ def main() -> int:
 
     shell = SidekickShell(
         coordinator=coordinator,
-        ui_cfg={**config.ui.model_dump(), "voice_reply_enabled": config.part4_voice_afk.voice_reply_enabled},
+        ui_cfg={
+            **config.ui.model_dump(),
+            "voice_reply_enabled": config.part4_voice_afk.voice_reply_enabled,
+            "auto_start_ollama": config.part2_orchestrator.auto_start_ollama,
+        },
         on_quit_callback=registry.stop_triggers,
         event_bus=bus,
         audit_log_path=audit.log_path,
