@@ -241,6 +241,14 @@ class FileAccessPolicy:
             for name in self.PERSONAL_FOLDER_NAMES:
                 cand = (home / name).resolve(strict=False)
                 l1.append(cand)
+            # Also honor real Windows Shell Folders (e.g. OneDrive-redirected Desktop/Documents/Pictures)
+            try:
+                from agents.pc_search import discover_windows_shell_folders
+
+                for shell_p in discover_windows_shell_folders().values():
+                    l1.append(shell_p.resolve(strict=False))
+            except Exception:
+                pass
         else:
             for pf in personal_folders:
                 if pf and pf.strip():

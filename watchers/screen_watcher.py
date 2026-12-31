@@ -260,7 +260,8 @@ class ScreenWatcher(BaseTrigger):
         except ImportError as exc:
             raise RuntimeError("Screen capture requires 'mss' and 'Pillow'.") from exc
 
-        with mss.mss() as sct:
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        with mss_cls() as sct:
             # monitors[0] is the virtual bounding box; monitors[1] is primary monitor
             primary = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
             virt = sct.monitors[0]

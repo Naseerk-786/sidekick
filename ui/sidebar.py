@@ -29,7 +29,7 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFontDatabase, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFontDatabase, QIcon, QImage, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -49,10 +49,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from agents.coordinator import is_shutdown_command
 from agents.research_agent import looks_like_research_request
 from core.contracts import AgentEvent, AgentResponse, RoutingMode
 from core.event_bus import EventBus
 from core.ports import BaseCoordinator, active_processes
+from core.subprocess_utils import hidden_subprocess_kwargs
 from ui.cards import (
     ActionConfirmationCard,
     DigestCard,
@@ -331,7 +333,10 @@ class _FlowLayout(QLayout):
 
 
 class _CommandLineEdit(QLineEdit):
-    """Composer input supporting Up/Down command history recall without breaking normal editing."""
+    """Composer input supporting Up/Down command history recall and direct Ctrl+V screenshot paste."""
+
+    image_pasted = Signal(object)
+    image_file_pasted = Signal(str)
 
     def __init__(self, parent=None, *, max_history: int = 50) -> None:
         super().__init__(parent)
@@ -355,7 +360,33 @@ class _CommandLineEdit(QLineEdit):
         self._cursor = len(self._history)
         self._draft = ""
 
+    def try_paste_clipboard_image(self) -> bool:
+        """If the clipboard holds a screenshot/image (or image file URL), emit it and return True."""
+        cb = QApplication.clipboard()
+        if cb is None:
+            return False
+        mime = cb.mimeData()
+        if mime is None:
+            return False
+        if mime.hasImage():
+            img = cb.image()
+            if isinstance(img, QImage) and not img.isNull():
+                self.image_pasted.emit(img)
+                return True
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    local = url.toLocalFile()
+                    if Path(local).suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp"} and Path(local).is_file():
+                        self.image_file_pasted.emit(local)
+                        return True
+        return False
+
     def keyPressEvent(self, event) -> None:
+        if event.matches(QKeySequence.StandardKey.Paste):
+            if self.try_paste_clipboard_image():
+                event.accept()
+                return
         if event.key() == Qt.Key.Key_Up and self._history:
             if self._cursor == len(self._history):
                 self._draft = self.text()
@@ -604,6 +635,7 @@ class FloatingPill(QWidget):
     snap_requested = Signal()
     eye_toggled = Signal(bool)
     mic_toggled = Signal(bool)
+    quit_requested = Signal()
     moved = Signal(QPoint)
     interaction_started = Signal()
 
@@ -681,6 +713,19 @@ class FloatingPill(QWidget):
         self._open_btn.setStyleSheet(self._pill_btn_style("#292A2D", "#F3F3F3", "#3A3C42"))
         self._open_btn.clicked.connect(self._on_open_clicked)
         row.addWidget(self._open_btn)
+
+        self._quit_btn = QPushButton()
+        self._quit_btn.setIcon(get_icon("power", color="#A1A1AA", size=13))
+        self._quit_btn.setIconSize(QSize(13, 13))
+        self._quit_btn.setFixedSize(26, 26)
+        self._quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._quit_btn.setToolTip("Terminate Sidekick completely")
+        self._quit_btn.setStyleSheet(
+            "QPushButton { background: #1C1D20; border: 1px solid #303135; border-radius: 13px; }"
+            "QPushButton:hover { background: #2D181B; border-color: #EF4444; }"
+        )
+        self._quit_btn.clicked.connect(self.quit_requested.emit)
+        row.addWidget(self._quit_btn)
 
         self._refresh_toggle_styles()
         self.adjustSize()
@@ -840,6 +885,9 @@ class SidekickDrawer(QWidget):
         auto_collapse: bool = True,
         auto_hide_after_action: bool = True,
         compact_toolbars: bool = False,
+        show_status_strip: bool = False,
+        show_bubble_debug_badges: bool = False,
+        snip_dir: str | Path | None = None,
         event_bus: EventBus | None = None,
         voice_reply_enabled: bool = False,
         voice_tts: VoiceTTSWatcher | None = None,
@@ -853,6 +901,11 @@ class SidekickDrawer(QWidget):
         self._interaction_mode = "voice" if str(default_interaction_mode).lower() == "voice" else "text"
         self._auto_hide_after_action = bool(auto_hide_after_action)
         self._compact_toolbars = bool(compact_toolbars)
+        self._show_status_strip = bool(show_status_strip)
+        self._show_bubble_debug_badges = bool(show_bubble_debug_badges)
+        self._snip_dir = Path(snip_dir) if snip_dir else (Path(__file__).resolve().parents[1] / "data" / "visual_kb" / "snips")
+        self._pending_image_path: str | None = None
+        self._live_voice_interrupt_cb: Any = None
         self._shared_mic_apps: list[str] = []
         self._auto_readout = False
         self._task_cards: dict[str, TaskProgressCard] = {}
@@ -885,6 +938,7 @@ class SidekickDrawer(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAcceptDrops(True)
         self.setMinimumSize(360, 440)
         self.resize(width_px, height_px)
 
@@ -1291,10 +1345,26 @@ class SidekickDrawer(QWidget):
             "QPushButton:hover { background: #292A2D; border-color: #3E4047; }"
         )
         header.addWidget(close_btn)
+
+        self._quit_btn = QPushButton()
+        self._quit_btn.setIcon(get_icon("power", color="#FCA5A5", size=14))
+        self._quit_btn.setIconSize(QSize(14, 14))
+        self._quit_btn.setFixedSize(28, 28)
+        self._quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._quit_btn.setToolTip("Terminate Sidekick completely (or say 'Hey Sidekick switch off')")
+        self._quit_btn.clicked.connect(self.quit_requested.emit)
+        self._quit_btn.setStyleSheet(
+            "QPushButton { background: #211719; border: 1px solid #4B282E; border-radius: 14px; }"
+            "QPushButton:hover { background: #3B181E; border-color: #EF4444; }"
+        )
+        header.addWidget(self._quit_btn)
         main.addLayout(header)
 
-        # Top Control Bar (Row 2: Cohesive Model, VRAM, Eye, Mic & Target Status Strip)
-        capture_bar = QHBoxLayout()
+        # Top Control Bar (Row 2: Telemetry/Status Strip — hidden by default for a clean, clutter-free UI)
+        self._stats_bar = QWidget()
+        self._stats_bar.setStyleSheet("background: transparent;")
+        capture_bar = QHBoxLayout(self._stats_bar)
+        capture_bar.setContentsMargins(0, 0, 0, 0)
         capture_bar.setSpacing(4)
 
         self._model_badge = QLabel("Local · local-rules")
@@ -1320,7 +1390,8 @@ class SidekickDrawer(QWidget):
         capture_bar.addWidget(self._mic_indicator)
         capture_bar.addStretch()
         capture_bar.addWidget(self._target_indicator)
-        main.addLayout(capture_bar)
+        self._stats_bar.setVisible(self._show_status_strip)
+        main.addWidget(self._stats_bar)
 
         header_sep = QFrame()
         header_sep.setFixedHeight(1)
@@ -1411,7 +1482,7 @@ class SidekickDrawer(QWidget):
         tt_row.setContentsMargins(9, 0, 7, 0)
         tt_row.setSpacing(6)
 
-        tt_lbl = QLabel("Quick Tools · Gmail · GitHub · Files")
+        tt_lbl = QLabel("Quick Tools · Gmail · Drive · GitHub · Files")
         tt_lbl.setStyleSheet(f"{_ui_font_rule()} color: #8E9099; font-size: 10.5px; font-weight: 500;")
         tt_row.addWidget(tt_lbl)
         tt_row.addStretch()
@@ -1512,6 +1583,91 @@ class SidekickDrawer(QWidget):
         if gm_agent is not None and hasattr(gm_agent, "gmail_service") and _animations_enabled():
             try:
                 self.set_gmail_connected(bool(gm_agent.gmail_service.has_stored_token()))
+            except Exception:
+                pass
+
+        # Compact Google Drive Strip (Connect Drive / Test / Files / Disconnect)
+        self._gdrive_bar = QFrame()
+        self._gdrive_bar.setObjectName("GDriveBar")
+        self._gdrive_bar.setStyleSheet(
+            """
+            #GDriveBar {
+                background-color: #151618;
+                border: 1px solid #2A2B30;
+                border-radius: 10px;
+            }
+            """
+        )
+        gd_flow = _FlowLayout(self._gdrive_bar, h_spacing=6, v_spacing=4)
+        gd_flow.setContentsMargins(10, 5, 10, 5)
+
+        gd_st_wrap = QWidget()
+        gd_st_wrap.setStyleSheet("background: transparent;")
+        gd_st_row = QHBoxLayout(gd_st_wrap)
+        gd_st_row.setContentsMargins(0, 2, 4, 2)
+        gd_st_row.setSpacing(6)
+        self._gdrive_icon_lbl = QLabel()
+        self._gdrive_icon_lbl.setFixedSize(13, 13)
+        self._gdrive_icon_lbl.setPixmap(render_pixmap("folder-tree", color="#777982", size=13))
+        gd_st_row.addWidget(self._gdrive_icon_lbl)
+        self._gdrive_status_lbl = QLabel("Drive · Not connected")
+        self._gdrive_status_lbl.setStyleSheet(
+            f"{_ui_font_rule()} font-size: 11px; font-weight: 500; color: #A1A1AA;"
+        )
+        gd_st_row.addWidget(self._gdrive_status_lbl)
+        gd_flow.addWidget(gd_st_wrap)
+
+        self._gdrive_connect_btn = QPushButton("Connect Drive")
+        self._gdrive_connect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gdrive_connect_btn.setToolTip("Authorize Google Drive (read, edit, share) via Google Desktop OAuth")
+        self._gdrive_connect_btn.setStyleSheet(
+            f"QPushButton {{ {_ui_font_rule()} background: #4C7DFF; color: #FFFFFF; border: none; "
+            "border-radius: 7px; padding: 3px 9px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #3D6CEB; }"
+        )
+        self._gdrive_connect_btn.clicked.connect(lambda: self.submit_text("/drive connect"))
+        gd_flow.addWidget(self._gdrive_connect_btn)
+
+        self._gdrive_test_btn = QPushButton("Test Drive")
+        self._gdrive_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gdrive_test_btn.setToolTip("Verify Google Drive API quota & token (/drive test)")
+        self._gdrive_test_btn.setStyleSheet(
+            f"QPushButton {{ {_ui_font_rule()} background: #1C1D20; color: #E4E4E7; "
+            "border: 1px solid #303135; border-radius: 7px; padding: 3px 9px; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background: #292A2D; border-color: #4C7DFF; }"
+        )
+        self._gdrive_test_btn.clicked.connect(lambda: self.submit_text("/drive test"))
+        gd_flow.addWidget(self._gdrive_test_btn)
+
+        self._gdrive_files_btn = QPushButton("Files")
+        self._gdrive_files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gdrive_files_btn.setToolTip("List Google Drive files (/drive ls)")
+        self._gdrive_files_btn.setStyleSheet(
+            f"QPushButton {{ {_ui_font_rule()} background: #1C1D20; color: #A1A1AA; "
+            "border: 1px solid #303135; border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background: #292A2D; color: #F3F3F3; border-color: #4C7DFF; }"
+        )
+        self._gdrive_files_btn.clicked.connect(lambda: self.submit_text("/drive ls"))
+        gd_flow.addWidget(self._gdrive_files_btn)
+
+        self._gdrive_disconnect_btn = QPushButton("Disconnect")
+        self._gdrive_disconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gdrive_disconnect_btn.setToolTip("Remove Google Drive OAuth tokens from Windows Credential Manager")
+        self._gdrive_disconnect_btn.setStyleSheet(
+            f"QPushButton {{ {_ui_font_rule()} background: #1C1D20; color: #FCA5A5; "
+            "border: 1px solid #4B282E; border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background: #2A191D; border-color: #F87171; }"
+        )
+        self._gdrive_disconnect_btn.clicked.connect(lambda: self.submit_text("/drive disconnect"))
+        self._gdrive_disconnect_btn.setVisible(False)
+        gd_flow.addWidget(self._gdrive_disconnect_btn)
+
+        gd_agent = reg.get_agent("gdrive") if reg is not None else None
+        self._gdrive_bar.setVisible(gd_agent is not None)
+        main.addWidget(self._gdrive_bar)
+        if gd_agent is not None and hasattr(gd_agent, "gdrive_service") and _animations_enabled():
+            try:
+                self.set_gdrive_connected(bool(gd_agent.gdrive_service.has_stored_token()))
             except Exception:
                 pass
 
@@ -1737,6 +1893,45 @@ class SidekickDrawer(QWidget):
         self._working_bar = _WorkingBar()
         main.addWidget(self._working_bar)
 
+        # Attached Screenshot Preview Bar (appears ONLY when the user pastes Ctrl+V or drops an image!)
+        self._attach_bar = QFrame()
+        self._attach_bar.setObjectName("AttachPreviewBar")
+        self._attach_bar.setStyleSheet(
+            "#AttachPreviewBar { background: #171920; border: 1px solid #354160; border-radius: 10px; }"
+        )
+        att_row = QHBoxLayout(self._attach_bar)
+        att_row.setContentsMargins(8, 5, 8, 5)
+        att_row.setSpacing(8)
+
+        self._attach_thumb = QLabel()
+        self._attach_thumb.setFixedSize(44, 30)
+        self._attach_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._attach_thumb.setStyleSheet(
+            "background: #101112; border: 1px solid #303135; border-radius: 5px;"
+        )
+        att_row.addWidget(self._attach_thumb)
+
+        self._attach_label = QLabel("Screenshot attached — press Enter or type a question")
+        self._attach_label.setStyleSheet(
+            f"{_ui_font_rule()} color: #E4E4E7; font-size: 11px; font-weight: 500;"
+        )
+        att_row.addWidget(self._attach_label, 1)
+
+        self._attach_clear_btn = QPushButton()
+        self._attach_clear_btn.setIcon(get_icon("x", color="#A1A1AA", size=12))
+        self._attach_clear_btn.setIconSize(QSize(12, 12))
+        self._attach_clear_btn.setFixedSize(22, 22)
+        self._attach_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._attach_clear_btn.setToolTip("Remove attached screenshot")
+        self._attach_clear_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 6px; }"
+            "QPushButton:hover { background: #292A2D; }"
+        )
+        self._attach_clear_btn.clicked.connect(self.clear_attached_image)
+        att_row.addWidget(self._attach_clear_btn)
+        self._attach_bar.setVisible(False)
+        main.addWidget(self._attach_bar)
+
         # Refined Rounded Premium Composer (#1C1D20)
         composer_frame = QFrame()
         composer_frame.setObjectName("ComposerFrame")
@@ -1754,16 +1949,31 @@ class SidekickDrawer(QWidget):
             """
         )
         input_row = QHBoxLayout(composer_frame)
-        input_row.setContentsMargins(13, 6, 7, 6)
-        input_row.setSpacing(8)
+        input_row.setContentsMargins(10, 6, 7, 6)
+        input_row.setSpacing(7)
+
+        self._attach_img_btn = QPushButton()
+        self._attach_img_btn.setIcon(get_icon("image", color="#A1A1AA", size=15))
+        self._attach_img_btn.setIconSize(QSize(15, 15))
+        self._attach_img_btn.setFixedSize(30, 30)
+        self._attach_img_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._attach_img_btn.setToolTip("Paste screenshot from clipboard (Ctrl+V) or attach an image file")
+        self._attach_img_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: 1px solid transparent; border-radius: 8px; }"
+            "QPushButton:hover { background: #292A2D; border-color: #3E4047; }"
+        )
+        self._attach_img_btn.clicked.connect(self._on_attach_image_clicked)
+        input_row.addWidget(self._attach_img_btn)
 
         self._input = _CommandLineEdit()
-        self._input.setPlaceholderText("Ask Sidekick anything, or type /help...")
+        self._input.setPlaceholderText("Ask Sidekick anything, or paste a screenshot (Ctrl+V)...")
         self._input.setStyleSheet(
             f"QLineEdit {{ {_ui_font_rule()} background: transparent; color: #F3F3F3; "
             "border: none; padding: 0; font-size: 13px; }}"
         )
         self._input.returnPressed.connect(self._on_send_clicked)
+        self._input.image_pasted.connect(self.attach_pasted_image)
+        self._input.image_file_pasted.connect(self.attach_image_file)
         input_row.addWidget(self._input, 1)
 
         self._talk_btn = QPushButton("Talk")
@@ -2095,6 +2305,10 @@ class SidekickDrawer(QWidget):
         act_gmail_conn.triggered.connect(lambda: self.submit_text("/gmail connect"))
         act_gmail_test = QAction("Test Gmail Connection", menu)
         act_gmail_test.triggered.connect(lambda: self.submit_text("/gmail test"))
+        act_gdrive_conn = QAction("Connect Google Drive (OAuth)", menu)
+        act_gdrive_conn.triggered.connect(lambda: self.submit_text("/drive connect"))
+        act_gdrive_list = QAction("Google Drive Files (/drive ls)", menu)
+        act_gdrive_list.triggered.connect(lambda: self.submit_text("/drive ls"))
         act_github_dash = QAction("GitHub Dashboard (/gh)", menu)
         act_github_dash.triggered.connect(lambda: self.submit_text("/gh dashboard"))
         act_voice = QAction("Voice Push-to-Talk (Alt+Space)", menu)
@@ -2121,6 +2335,8 @@ class SidekickDrawer(QWidget):
         menu.addAction(act_gmail_list)
         menu.addAction(act_gmail_conn)
         menu.addAction(act_gmail_test)
+        menu.addAction(act_gdrive_conn)
+        menu.addAction(act_gdrive_list)
         menu.addAction(act_github_dash)
         menu.addAction(act_voice)
         menu.addSeparator()
@@ -2218,6 +2434,8 @@ class SidekickDrawer(QWidget):
                 setter(RoutingMode(text))
             except Exception:
                 pass
+        if self._interaction_mode == "voice":
+            self.interaction_mode_changed.emit("voice")
 
     def _refresh_interaction_mode_styles(self) -> None:
         is_voice = self._interaction_mode == "voice"
@@ -2245,9 +2463,9 @@ class SidekickDrawer(QWidget):
         self._voice_mode_btn.setStyleSheet(active_voice_qss if is_voice else idle_qss)
         if hasattr(self, "_input"):
             self._input.setPlaceholderText(
-                "Voice Mode ON — speak any task, or type..."
+                "Voice Mode ON — talk naturally, or type / paste (Ctrl+V)..."
                 if is_voice
-                else "Ask Sidekick anything, or type /help..."
+                else "Ask Sidekick anything, or paste a screenshot (Ctrl+V)..."
             )
         # Keep Voice Mode ultra-clean and uncluttered (hide dense toolbar strips in Voice Mode)
         if hasattr(self, "_voice_stage"):
@@ -2272,15 +2490,18 @@ class SidekickDrawer(QWidget):
         is_voice = self._interaction_mode == "voice"
         reg = getattr(self._coordinator, "_registry", None)
         has_gm = bool(reg is not None and reg.get_agent("gmail") is not None)
+        has_gd = bool(reg is not None and reg.get_agent("gdrive") is not None)
         has_gh = bool(reg is not None and reg.get_agent("github") is not None)
         has_fs = bool(reg is not None and reg.get_agent("filesystem") is not None)
-        active_count = int(has_gm) + int(has_gh) + int(has_fs)
+        active_count = int(has_gm) + int(has_gd) + int(has_gh) + int(has_fs)
 
         if is_voice or active_count == 0:
             if hasattr(self, "_tools_toggle_bar"):
                 self._tools_toggle_bar.setVisible(False)
             if hasattr(self, "_gmail_bar"):
                 self._gmail_bar.setVisible(False)
+            if hasattr(self, "_gdrive_bar"):
+                self._gdrive_bar.setVisible(False)
             if hasattr(self, "_github_bar"):
                 self._github_bar.setVisible(False)
             if hasattr(self, "_fs_bar"):
@@ -2292,6 +2513,8 @@ class SidekickDrawer(QWidget):
                 self._tools_toggle_bar.setVisible(False)
             if hasattr(self, "_gmail_bar"):
                 self._gmail_bar.setVisible(has_gm)
+            if hasattr(self, "_gdrive_bar"):
+                self._gdrive_bar.setVisible(has_gd)
             if hasattr(self, "_github_bar"):
                 self._github_bar.setVisible(has_gh)
             if hasattr(self, "_fs_bar"):
@@ -2304,12 +2527,21 @@ class SidekickDrawer(QWidget):
             self._tools_toggle_btn.setText("Hide ▴" if self._tools_expanded else "Show ▾")
         if hasattr(self, "_gmail_bar"):
             self._gmail_bar.setVisible(has_gm and self._tools_expanded)
+        if hasattr(self, "_gdrive_bar"):
+            self._gdrive_bar.setVisible(has_gd and self._tools_expanded)
         if hasattr(self, "_github_bar"):
             self._github_bar.setVisible(has_gh and self._tools_expanded)
         if hasattr(self, "_fs_bar"):
             self._fs_bar.setVisible(has_fs and self._tools_expanded)
 
     def _on_voice_orb_clicked(self) -> None:
+        if callable(self._live_voice_interrupt_cb):
+            try:
+                if self._live_voice_interrupt_cb():
+                    self._voice_stage.set_voice_status("listening", "Live Voice · Listening...", "Speech interrupted.")
+                    return
+            except Exception:
+                pass
         if self._voice_tts is not None and self._voice_tts.is_speaking:
             self._voice_tts.stop_speaking()
             self._voice_stage.set_voice_status("listening", "Voice Mode · Listening...", "Speech interrupted.")
@@ -2436,6 +2668,11 @@ class SidekickDrawer(QWidget):
 
     def emergency_stop(self) -> None:
         """Hard Emergency Stop: terminate supervised subprocesses, cancel active task, stop speech & capture."""
+        if callable(self._live_voice_interrupt_cb):
+            try:
+                self._live_voice_interrupt_cb()
+            except Exception:
+                pass
         if self._voice_tts is not None:
             self._voice_tts.stop_speaking()
         self._stop_voice_capture()
@@ -2479,13 +2716,90 @@ class SidekickDrawer(QWidget):
     def _on_task_action(self, plan_id: str, action: str) -> None:
         self._run_worker(task_action=(plan_id, action))
 
+    def attach_pasted_image(self, image: QImage) -> str | None:
+        """Persist a pasted clipboard QImage into the snips folder and stage it in the composer preview bar."""
+        if not isinstance(image, QImage) or image.isNull():
+            return None
+        try:
+            self._snip_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:21]
+            out_path = self._snip_dir / f"pasted_{stamp}.png"
+            if not image.save(str(out_path), "PNG"):
+                return None
+            return self.attach_image_file(str(out_path), width=image.width(), height=image.height())
+        except Exception as exc:
+            self._set_trace_text(f"Could not attach pasted screenshot: {exc}")
+            return None
+
+    def attach_image_file(self, image_path: str, *, width: int = 0, height: int = 0) -> str | None:
+        """Attach an existing local image file into the composer preview bar until sent or cleared."""
+        p = Path(image_path)
+        if not p.is_file():
+            return None
+        self._pending_image_path = str(p)
+        pix = QPixmap(str(p))
+        if not pix.isNull():
+            if not width or not height:
+                width, height = pix.width(), pix.height()
+            thumb = pix.scaled(44, 30, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self._attach_thumb.setPixmap(thumb)
+        dims = f" ({width}×{height})" if width and height else ""
+        self._attach_label.setText(f"Screenshot attached{dims} — press Enter or ask a question")
+        self._attach_bar.setVisible(True)
+        self._input.setFocus()
+        return str(p)
+
+    def clear_attached_image(self) -> None:
+        self._pending_image_path = None
+        self._attach_thumb.clear()
+        self._attach_bar.setVisible(False)
+
+    def _on_attach_image_clicked(self) -> None:
+        """Paste a screenshot directly from clipboard if present, otherwise let the user pick an image file."""
+        if self._input.try_paste_clipboard_image():
+            return
+        self.suppress_auto_collapse_for(4.0)
+        start_dir = str(Path.home() / "Pictures") if (Path.home() / "Pictures").is_dir() else str(Path.home())
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Attach Screenshot or Image",
+            start_dir,
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if chosen and chosen.strip():
+            self.attach_image_file(chosen.strip())
+
     def _on_send_clicked(self) -> None:
         text = self._input.text().strip()
-        if not text:
+        attached = self._pending_image_path
+        if not text and not attached:
             return
-        self._input.record(text)
+        if text:
+            self._input.record(text)
         self._input.clear()
+        if attached:
+            self.clear_attached_image()
+            self.submit_pasted_screenshot(attached, text)
+            return
         self.submit_text(text)
+
+    def submit_pasted_screenshot(self, image_path: str, question: str = "") -> None:
+        """Analyze ONLY a screenshot the user explicitly pasted or dropped into Sidekick."""
+        if self._voice_tts is not None:
+            self._voice_tts.stop_speaking()
+        self._turn_anchor_widget = None
+        display_q = question.strip() or "Analyze this screenshot"
+        self._append_bubble("You", display_q, is_user=True, image_path=image_path)
+        mode = RoutingMode(self._mode_combo.currentText())
+        event = AgentEvent(
+            trigger="chat",
+            text=question.strip() or "Analyze this screenshot, explain what is shown, and help fix any errors.",
+            mode=mode,
+            frames=[image_path],
+            target_hwnd=self._target_hwnd,
+            metadata=self._build_metadata({"pasted_screenshot": True}),
+        )
+        self._run_worker(event=event)
 
     def suppress_auto_collapse_for(self, seconds: float = 2.0) -> None:
         """Prevent transient Windows focus/activation jitter from hiding the drawer immediately on reveal."""
@@ -2564,7 +2878,7 @@ class SidekickDrawer(QWidget):
                 subprocess.Popen(["notepad.exe", str(dest)])  # noqa: S603, S607
                 self._set_trace_text(f"Opened in Notepad: {dest.name}")
             elif plat == "vscode":
-                subprocess.Popen(["cmd", "/c", "code", str(dest)])  # noqa: S603, S607
+                subprocess.Popen(["cmd", "/c", "code", str(dest)], **hidden_subprocess_kwargs())  # noqa: S603, S607
                 self._set_trace_text(f"Opened in VS Code: {dest.name}")
             elif plat == "reveal":
                 subprocess.Popen(["explorer.exe", f"/select,{dest}"])  # noqa: S603, S607
@@ -2782,10 +3096,42 @@ class SidekickDrawer(QWidget):
             self._gmail_connect_btn.setVisible(True)
             self._gmail_disconnect_btn.setVisible(False)
 
+    def set_gdrive_connected(self, connected: bool) -> None:
+        """Update the Google Drive bar buttons cleanly without touching tokens."""
+        if connected:
+            self._gdrive_status_lbl.setText("Drive · Connected")
+            self._gdrive_status_lbl.setStyleSheet(
+                f"{_ui_font_rule()} font-size: 11px; font-weight: 600; color: #F3F3F3;"
+            )
+            self._gdrive_icon_lbl.setPixmap(render_pixmap("folder-tree", color="#22C55E", size=13))
+            self._gdrive_connect_btn.setVisible(False)
+            self._gdrive_disconnect_btn.setVisible(True)
+        else:
+            self._gdrive_status_lbl.setText("Drive · Not connected")
+            self._gdrive_status_lbl.setStyleSheet(
+                f"{_ui_font_rule()} font-size: 11px; font-weight: 500; color: #A1A1AA;"
+            )
+            self._gdrive_icon_lbl.setPixmap(render_pixmap("folder-tree", color="#777982", size=13))
+            self._gdrive_connect_btn.setVisible(True)
+            self._gdrive_disconnect_btn.setVisible(False)
+
     def _on_response(self, resp: AgentResponse) -> None:
         self._working_bar.stop_working()
         if self._talk_btn.isChecked() or self._voice_listening:
             self._reset_talk_button()
+
+        # Silent immediate app termination (e.g. "Hey Sidekick switch off") — zero spoken reply!
+        if isinstance(resp.metadata, dict) and resp.metadata.get("terminate_app"):
+            if self._voice_tts is not None:
+                self._voice_tts.stop_speaking()
+            if callable(self._live_voice_interrupt_cb):
+                try:
+                    self._live_voice_interrupt_cb()
+                except Exception:
+                    pass
+            self.quit_requested.emit()
+            return
+
         loc_tag = "Local" if resp.is_local else "Cloud"
         self._model_badge.setText(f"{loc_tag} · {resp.model_used}")
         if resp.is_local:
@@ -2898,6 +3244,8 @@ class SidekickDrawer(QWidget):
 
         if isinstance(resp.metadata, dict) and "gmail_connected" in resp.metadata:
             self.set_gmail_connected(bool(resp.metadata["gmail_connected"]))
+        if isinstance(resp.metadata, dict) and "gdrive_connected" in resp.metadata:
+            self.set_gdrive_connected(bool(resp.metadata["gdrive_connected"]))
 
         if isinstance(resp.metadata, dict) and isinstance(resp.metadata.get("github_status"), dict):
             gh_st = resp.metadata["github_status"]
@@ -3038,10 +3386,17 @@ class SidekickDrawer(QWidget):
                 )
 
         request_trigger = str(resp.metadata.get("_request_trigger") or "") if isinstance(resp.metadata, dict) else ""
+        suppress_tts = bool(
+            isinstance(resp.metadata, dict)
+            and (resp.metadata.get("suppress_local_tts") or resp.metadata.get("silent"))
+        )
         should_speak = (
-            self._interaction_mode == "voice"
-            or (request_trigger == "voice" and self._voice_reply_enabled)
-            or self._auto_readout
+            not suppress_tts
+            and (
+                self._interaction_mode == "voice"
+                or (request_trigger == "voice" and self._voice_reply_enabled)
+                or self._auto_readout
+            )
         )
         if should_speak and self._voice_tts is not None:
             if is_stealth_ready:
@@ -3095,6 +3450,7 @@ class SidekickDrawer(QWidget):
         is_error: bool = False,
         response: AgentResponse | None = None,
         quick_chips: list[tuple[str, str]] | None = None,
+        image_path: str | None = None,
         auto_scroll: bool = True,
     ) -> QWidget:
         wrapper = QWidget()
@@ -3181,6 +3537,23 @@ class SidekickDrawer(QWidget):
         head_row.addWidget(ts_label)
         vbox.addLayout(head_row)
 
+        if image_path and Path(image_path).is_file():
+            pix = QPixmap(image_path)
+            if not pix.isNull():
+                img_lbl = QLabel()
+                img_lbl.setPixmap(
+                    pix.scaled(
+                        240,
+                        135,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+                img_lbl.setStyleSheet(
+                    "background: #101112; border: 1px solid #303135; border-radius: 7px; padding: 2px;"
+                )
+                vbox.addWidget(img_lbl)
+
         body = QLabel()
         body.setWordWrap(True)
         body.setTextFormat(Qt.TextFormat.RichText)
@@ -3194,18 +3567,19 @@ class SidekickDrawer(QWidget):
             chip_bar.chip_clicked.connect(self.submit_text)
             vbox.addWidget(chip_bar)
 
-        if response is not None:
+        if response is not None and (self._show_bubble_debug_badges or response.redactions_applied > 0):
             meta_row = QHBoxLayout()
             meta_row.setSpacing(6)
 
-            route_badge = QLabel(
-                f"{'LOCAL' if response.is_local else 'CLOUD'} · {response.routing_reason}"
-            )
-            route_badge.setStyleSheet(
-                f"{_mono_font_rule()} background: #101112; color: #777982; "
-                "border: 1px solid #26272B; border-radius: 7px; padding: 2px 7px; font-size: 9.5px;"
-            )
-            meta_row.addWidget(route_badge)
+            if self._show_bubble_debug_badges:
+                route_badge = QLabel(
+                    f"{'LOCAL' if response.is_local else 'CLOUD'} · {response.routing_reason}"
+                )
+                route_badge.setStyleSheet(
+                    f"{_mono_font_rule()} background: #101112; color: #777982; "
+                    "border: 1px solid #26272B; border-radius: 7px; padding: 2px 7px; font-size: 9.5px;"
+                )
+                meta_row.addWidget(route_badge)
 
             if response.redactions_applied > 0:
                 redact_badge = QLabel(f"REDACTED: {response.redactions_applied}")
@@ -3215,7 +3589,7 @@ class SidekickDrawer(QWidget):
                     "font-size: 9.5px; font-weight: 600;"
                 )
                 meta_row.addWidget(redact_badge)
-            elif not response.is_local:
+            elif self._show_bubble_debug_badges and not response.is_local:
                 redact_badge = QLabel("REDACTED: 0 secrets")
                 redact_badge.setStyleSheet(
                     f"{_mono_font_rule()} background: #101112; color: #777982; "
@@ -3369,11 +3743,40 @@ class SidekickDrawer(QWidget):
             return
         super().keyPressEvent(event)
 
+    def dragEnterEvent(self, event) -> None:
+        mime = event.mimeData()
+        if mime is not None and (mime.hasImage() or mime.hasUrls()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:
+        mime = event.mimeData()
+        if mime is not None:
+            if mime.hasImage():
+                img = mime.imageData()
+                if isinstance(img, QImage) and not img.isNull():
+                    self.attach_pasted_image(img)
+                    event.acceptProposedAction()
+                    return
+            if mime.hasUrls():
+                for url in mime.urls():
+                    if url.isLocalFile():
+                        local = url.toLocalFile()
+                        if Path(local).suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}:
+                            self.attach_image_file(local)
+                            event.acceptProposedAction()
+                            return
+        super().dropEvent(event)
+
     def changeEvent(self, event) -> None:
         if (
             event.type() == QEvent.Type.ActivationChange
             and self._auto_collapse
             and not self._pinned
+            and not self._workers
+            and not self._active_proposal_id
+            and not self._pending_image_path
             and time.monotonic() >= self._collapse_guard_until
             and not self.isActiveWindow()
             and QApplication.activePopupWidget() is None
@@ -3383,11 +3786,17 @@ class SidekickDrawer(QWidget):
 
 
 class _MicHealthBridge(QObject):
-    """Thread-safe Qt signal relay for background startup mic verification and live voice telemetry."""
+    """Thread-safe Qt signal relay for background mic verification, TTS state, and Gemini Live voice."""
 
     checked = Signal(object, list)
     audio_level = Signal(float, str)
     tts_state = Signal(bool)
+    live_user_tx = Signal(str)
+    live_model_tx = Signal(str)
+    live_tool_resp = Signal(object)
+    live_status = Signal(str, str)
+    live_terminate = Signal()
+    live_fallback = Signal(str)
 
 
 class SidekickShell:
@@ -3418,8 +3827,19 @@ class SidekickShell:
         self._mic_health_bridge.checked.connect(self._apply_mic_health_to_ui)
         self._mic_health_bridge.audio_level.connect(self._on_live_audio_level)
         self._mic_health_bridge.tts_state.connect(self._on_tts_state_changed)
+        self._mic_health_bridge.live_user_tx.connect(self._on_live_user_transcript)
+        self._mic_health_bridge.live_model_tx.connect(self._on_live_model_transcript)
+        self._mic_health_bridge.live_tool_resp.connect(self._on_live_tool_response)
+        self._mic_health_bridge.live_status.connect(self._on_live_status_changed)
+        self._mic_health_bridge.live_terminate.connect(self.quit)
+        self._mic_health_bridge.live_fallback.connect(self._on_live_fallback_to_local)
         self._ensure_mic_on_launch = bool(ui_cfg.get("ensure_mic_on_launch", True))
         self._auto_start_ollama = bool(ui_cfg.get("auto_start_ollama", False))
+        self._clipboard_auto_trigger = bool(ui_cfg.get("clipboard_auto_trigger", False))
+        self._show_status_strip = bool(ui_cfg.get("show_status_strip", False))
+        self._gemini_live_enabled = bool(ui_cfg.get("gemini_live_enabled", True))
+        self._gemini_live_model = str(ui_cfg.get("gemini_live_model", "models/gemini-live-1"))
+        self._gemini_live_voice = str(ui_cfg.get("gemini_live_voice", "Fola"))
         self._default_interaction_mode = str(ui_cfg.get("default_interaction_mode", "text")).lower()
         self._drawer = SidekickDrawer(
             coordinator=coordinator,
@@ -3430,10 +3850,15 @@ class SidekickShell:
             auto_collapse=bool(ui_cfg.get("auto_collapse", True)),
             auto_hide_after_action=bool(ui_cfg.get("auto_hide_after_action", True)),
             compact_toolbars=bool(ui_cfg.get("compact_toolbars", False)),
+            show_status_strip=self._show_status_strip,
+            show_bubble_debug_badges=bool(ui_cfg.get("show_bubble_debug_badges", False)),
             event_bus=event_bus,
             voice_reply_enabled=self._voice_reply_enabled,
             voice_tts=self._voice_tts,
         )
+        # Real-time Gemini Live bidirectional voice session (lazy-created on first Voice Mode activation to keep idle RAM < 100 MB)
+        self._live_voice: Any = None
+        self._drawer._live_voice_interrupt_cb = self._interrupt_live_voice_if_speaking
         # Attach TTS speaker-echo guard + live audio-level orb telemetry onto Voice triggers
         reg = getattr(coordinator, "_registry", None)
         wake_trig = reg.get_trigger("wake_word") if (reg is not None and hasattr(reg, "get_trigger")) else None
@@ -3469,6 +3894,7 @@ class SidekickShell:
         self._pill.snap_requested.connect(self._on_snap)
         self._pill.eye_toggled.connect(self._on_eye_toggled)
         self._pill.mic_toggled.connect(self._on_mic_toggled)
+        self._pill.quit_requested.connect(self.quit)
         self._pill.moved.connect(lambda _pos: self._reposition_drawer())
         self._drawer.interaction_mode_changed.connect(self._on_drawer_interaction_mode_changed)
         self._drawer.collapse_requested.connect(self.hide_drawer)
@@ -3486,7 +3912,7 @@ class SidekickShell:
         self._focus_timer.start()
 
         self._vram_timer: QTimer | None = None
-        if _animations_enabled():
+        if _animations_enabled() and self._show_status_strip:
             mr = getattr(coordinator, "model_router", None)
             if mr is not None and getattr(mr, "vram_monitor", None) is not None:
                 self._refresh_vram()
@@ -3769,6 +4195,7 @@ class SidekickShell:
             self._drawer.play_open_animation()
             self._drawer.raise_()
             self._drawer.activateWindow()
+            self._drawer._input.setFocus()
             self._sync_voice_overlay_visibility()
 
     def hide_drawer(self) -> None:
@@ -3787,24 +4214,68 @@ class SidekickShell:
         self._drawer.set_interaction_mode("voice" if on else "text", emit_signal=False)
         self._apply_voice_mode_state(on)
 
-    def _apply_voice_mode_state(self, on: bool) -> None:
-        self._drawer.set_permission_indicators(mic_on=on)
-        self._drawer.set_voice_listening(False)
-        self._pill.set_mic_listening(False)
-        if not on and self._voice_tts is not None:
-            self._voice_tts.stop_speaking()
+    def _get_live_voice(self) -> Any:
+        if self._live_voice is None:
+            from watchers.gemini_live_voice import GeminiLiveVoiceSession
 
-        mic_mgr = getattr(self._drawer._coordinator, "_mic_manager", None)
-        if on and mic_mgr is not None and _animations_enabled():
-            try:
-                st = mic_mgr.ensure_mic_access(auto_unmute=True)
-                self._drawer.set_shared_mic_apps([a.app_name for a in st.other_active_apps])
-                if not st.privacy_allowed or not st.desktop_apps_allowed:
-                    self._drawer._set_trace_text("Windows Mic Privacy is OFF — run /mic settings to enable")
-                    self._notify_user("Enable desktop microphone access in Windows Privacy Settings (/mic settings).")
-            except Exception:
-                pass
+            self._live_voice = GeminiLiveVoiceSession(
+                coordinator=self._drawer._coordinator,
+                mic_manager=getattr(self._drawer._coordinator, "_mic_manager", None),
+                model=self._gemini_live_model,
+                voice_name=self._gemini_live_voice,
+                on_audio_level=lambda lvl, st: self._mic_health_bridge.audio_level.emit(lvl, st),
+                on_user_transcript=lambda txt: self._mic_health_bridge.live_user_tx.emit(txt),
+                on_model_transcript=lambda txt: self._mic_health_bridge.live_model_tx.emit(txt),
+                on_tool_response=lambda resp: self._mic_health_bridge.live_tool_resp.emit(resp),
+                on_status_changed=lambda st, msg: self._mic_health_bridge.live_status.emit(st, msg),
+                on_terminate_requested=lambda: self._mic_health_bridge.live_terminate.emit(),
+                on_fallback_to_local=lambda reason: self._mic_health_bridge.live_fallback.emit(reason),
+                foreground_provider=lambda: self._last_external_hwnd or get_foreground_hwnd(),
+            )
+        return self._live_voice
 
+    def _interrupt_live_voice_if_speaking(self) -> bool:
+        if self._live_voice is not None and self._live_voice.is_running and self._live_voice.is_speaking:
+            self._live_voice.interrupt_playback()
+            return True
+        return False
+
+    def _on_live_user_transcript(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        self._drawer._append_bubble("You (Voice)", clean, is_user=True)
+        if self._voice_overlay.isVisible():
+            self._voice_overlay.set_status("thinking", "Sidekick Live", f'"{clean}"')
+
+    def _on_live_model_transcript(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        self._drawer._append_bubble("Sidekick", clean, is_user=False)
+        short = clean if len(clean) <= 135 else (clean[:132] + "...")
+        self._drawer._voice_stage.set_voice_status("listening", "Live Voice · Ready", short)
+        if self._voice_overlay.isVisible():
+            self._voice_overlay.set_status("listening", "Live Voice · Ready", short)
+
+    def _on_live_tool_response(self, resp: AgentResponse) -> None:
+        """Render real workspace cards / confirmation proposals produced by Gemini Live tool calls."""
+        self._drawer._on_response(resp)
+
+    def _on_live_status_changed(self, state: str, message: str) -> None:
+        self._drawer._voice_stage.set_voice_status(state, message, "")
+        if self._voice_overlay.isVisible():
+            self._voice_overlay.set_status(state, message)
+        self._drawer._set_trace_text(message)
+
+    def _on_live_fallback_to_local(self, reason: str) -> None:
+        """Gracefully switch to offline/local WakeWord + warm TTS if Gemini Live is unavailable."""
+        if self._drawer.interaction_mode != "voice":
+            return
+        self._drawer._set_trace_text(f"Live Voice offline ({reason[:48]}) — switched to local voice")
+        self._arm_local_wake_watcher(True)
+
+    def _arm_local_wake_watcher(self, on: bool) -> bool:
         reg = getattr(self._drawer._coordinator, "_registry", None)
         vt = reg.get_trigger("voice_ptt") if (reg is not None and hasattr(reg, "get_trigger")) else None
         if vt is not None:
@@ -3822,16 +4293,63 @@ class SidekickShell:
         if callable(arm):
             try:
                 arm(on)
-                if on:
-                    shared = self._drawer._shared_mic_apps
-                    share_msg = f" (sharing mic with {', '.join(shared[:2])})" if shared else ""
-                    self._drawer._set_trace_text(
-                        f"Voice Mode ON{share_msg} · Speak any task hands-free"
-                    )
-                else:
-                    self._drawer._set_trace_text("Text Mode · Microphone off (click Voice or press Alt+Space)")
+                return True
             except Exception as exc:
                 self._notify_user(f"Voice Mode could not be started: {exc}")
+        return False
+
+    def _apply_voice_mode_state(self, on: bool) -> None:
+        self._drawer.set_permission_indicators(mic_on=on)
+        self._drawer.set_voice_listening(False)
+        self._pill.set_mic_listening(False)
+        if not on:
+            if self._live_voice is not None:
+                self._live_voice.stop()
+            if self._voice_tts is not None:
+                self._voice_tts.stop_speaking()
+            if self._arm_local_wake_watcher(False):
+                self._drawer._set_trace_text("Text Mode · Microphone off (click Voice or press Alt+Space)")
+            self._sync_voice_overlay_visibility()
+            return
+
+        mic_mgr = getattr(self._drawer._coordinator, "_mic_manager", None)
+        if mic_mgr is not None and _animations_enabled():
+            try:
+                st = mic_mgr.ensure_mic_access(auto_unmute=True)
+                self._drawer.set_shared_mic_apps([a.app_name for a in st.other_active_apps])
+                if not st.privacy_allowed or not st.desktop_apps_allowed:
+                    self._drawer._set_trace_text("Windows Mic Privacy is OFF — run /mic settings to enable")
+                    self._notify_user("Enable desktop microphone access in Windows Privacy Settings (/mic settings).")
+            except Exception:
+                pass
+
+        cur_route = self._drawer._mode_combo.currentText()
+        use_gemini_live = (
+            _animations_enabled()
+            and self._gemini_live_enabled
+            and cur_route != "local"
+        )
+        if use_gemini_live:
+            live = self._get_live_voice()
+            if live.is_configured:
+                self._arm_local_wake_watcher(False)
+                if live.start():
+                    self._drawer._voice_stage.set_voice_status(
+                        "listening",
+                        "Live Voice · Talk naturally",
+                        "Real-time conversation with full workspace control. Say 'Hey Sidekick switch off' to quit.",
+                    )
+                    self._drawer._set_trace_text("Gemini Live Voice ON (Fola) · Talk naturally hands-free")
+                    self._sync_voice_overlay_visibility()
+                    return
+
+        # Local / offline / headless fallback: warm persistent Windows TTS + snappy WakeWordWatcher
+        if _animations_enabled() and self._voice_tts is not None:
+            self._voice_tts.prewarm()
+        if self._arm_local_wake_watcher(True):
+            shared = self._drawer._shared_mic_apps
+            share_msg = f" (sharing mic with {', '.join(shared[:2])})" if shared else ""
+            self._drawer._set_trace_text(f"Voice Mode ON{share_msg} · Speak any task hands-free")
         self._sync_voice_overlay_visibility()
 
     def handle_wake_detected(self, event: AgentEvent) -> None:
@@ -3860,6 +4378,9 @@ class SidekickShell:
         self._pill.set_mic_listening(False)
         spoken = (event.text or "").strip()
         if not spoken:
+            return
+        if is_shutdown_command(spoken):
+            self.quit()
             return
         if self._drawer._has_research_agent() and looks_like_research_request(spoken):
             self.hide_all_for_research()
@@ -3905,7 +4426,9 @@ class SidekickShell:
         self._drawer.dispatch_bus_event(event)
 
     def handle_clipboard_event(self, event: AgentEvent) -> None:
-        """Surface a captured clipboard snip card in the drawer."""
+        """Surface a background clipboard snip ONLY when auto-triggering is explicitly enabled."""
+        if not self._clipboard_auto_trigger:
+            return
         if not self._drawer.isVisible():
             self.toggle_drawer(event.target_hwnd)
         self._drawer.dispatch_bus_event(event)
@@ -4004,7 +4527,10 @@ class SidekickShell:
         self._tray = tray
 
     def quit(self) -> None:
-        self._voice_tts.stop_speaking()
+        if self._live_voice is not None:
+            self._live_voice.stop()
+        self._voice_tts.stop()
+        active_processes.terminate_all()
         self._voice_overlay.orb.stop_animation()
         self._voice_overlay.close()
         self._research_toast.stop_and_close()
@@ -4012,6 +4538,8 @@ class SidekickShell:
         if self._vram_timer is not None:
             self._vram_timer.stop()
         self._drawer.shutdown()
+        self._drawer.close()
+        self._pill.close()
         if self._tray:
             self._tray.hide()
         self._on_quit()

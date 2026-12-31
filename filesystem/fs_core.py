@@ -29,6 +29,16 @@ class FileSystemError(RuntimeError):
     """Raised when a filesystem operation is blocked by policy or fails cleanly."""
 
 
+class AmbiguousPathError(FileSystemError):
+    """Raised when a bare file/folder name matches multiple authorized paths across the PC."""
+
+    def __init__(self, query: str, candidates: list[Any]) -> None:
+        self.query = query
+        self.candidates = list(candidates)
+        paths_txt = "\n".join(f"• `{getattr(c, 'path', str(c))}`" for c in self.candidates[:6])
+        super().__init__(f"Found multiple matches for `{query}`:\n{paths_txt}")
+
+
 # Windows SHFileOperationW structures for safe Recycle Bin deletion (FO_DELETE + FOF_ALLOWUNDO)
 _FO_DELETE = 3
 _FOF_SILENT = 0x0004
@@ -109,11 +119,13 @@ class FileSystemCore:
         state: FileSystemState,
         *,
         app_catalog: Any | None = None,
+        pc_search: Any | None = None,
         low_storage_warn_pct: float = 10.0,
     ) -> None:
         self._policy = policy
         self._state = state
         self._catalog = app_catalog
+        self._pc_search = pc_search
         self._low_storage_warn_pct = float(low_storage_warn_pct)
 
     @property
@@ -146,8 +158,15 @@ class FileSystemCore:
 
     # --- 1. Path Resolution, Drives & Directory Navigation ---
 
-    def resolve_path(self, raw_path: str, *, base_dir: str | None = None) -> str:
-        """Resolve special Windows folders, drive shortcuts, bookmarks, relative paths, or absolute paths."""
+    def resolve_path(
+        self,
+        raw_path: str,
+        *,
+        base_dir: str | None = None,
+        search_existing: bool = True,
+        kind_hint: str | None = None,
+    ) -> str:
+        """Resolve special Windows folders, drive shortcuts, bookmarks, relative paths, or global PC matches."""
         clean = raw_path.strip().strip("\"'")
         cwd = base_dir or self._state.cwd
         if not clean or clean.lower() in {".", "here", "current", "current folder", "this folder", "this directory"}:
@@ -157,7 +176,7 @@ class FileSystemCore:
 
         low = clean.lower().rstrip("\\/")
         home = Path(os.path.expandvars("%USERPROFILE%")).resolve(strict=False)
-        special_map = {
+        special_map: dict[str, Path] = {
             "desktop": home / "Desktop",
             "downloads": home / "Downloads",
             "download": home / "Downloads",
@@ -170,6 +189,32 @@ class FileSystemCore:
             "music": home / "Music",
             "home": home,
         }
+        try:
+            from agents.pc_search import discover_windows_shell_folders
+
+            shells = discover_windows_shell_folders()
+            if "desktop" in shells:
+                special_map["desktop"] = shells["desktop"]
+            if "downloads" in shells:
+                special_map["downloads"] = shells["downloads"]
+                special_map["download"] = shells["downloads"]
+            if "documents" in shells:
+                special_map["documents"] = shells["documents"]
+                special_map["docs"] = shells["documents"]
+            if "pictures" in shells:
+                special_map["pictures"] = shells["pictures"]
+                special_map["photos"] = shells["pictures"]
+                special_map["screenshots"] = shells["pictures"] / "Screenshots"
+            if "videos" in shells:
+                special_map["videos"] = shells["videos"]
+            if "music" in shells:
+                special_map["music"] = shells["music"]
+            if "onedrive" in shells:
+                special_map["onedrive"] = shells["onedrive"]
+                special_map["one drive"] = shells["onedrive"]
+        except Exception:
+            pass
+
         if low in special_map:
             return str(special_map[low])
 
@@ -180,9 +225,11 @@ class FileSystemCore:
             return bmarks[bkey]
 
         # "D drive" / "drive E" / "D:"
-        m_drv = re.fullmatch(r"(?:drive\s+)?([a-z])(?:\s+drive|:)", low)
+        m_drv = re.fullmatch(r"(?:(?:my|the)\s+)?(?:drive\s+([a-z])|([a-z])(?:\s+drive|:))", low)
         if m_drv:
-            return f"{m_drv.group(1).upper()}:\\"
+            drv_letter = (m_drv.group(1) or m_drv.group(2) or "").upper()
+            if drv_letter:
+                return f"{drv_letter}:\\"
 
         # Relative to special folder, e.g. "Downloads/report.pdf" or "Desktop\notes.txt"
         parts = re.split(r"[\\/]", clean, maxsplit=1)
@@ -190,10 +237,52 @@ class FileSystemCore:
             return str(special_map[parts[0].lower()] / parts[1])
 
         expanded = os.path.expandvars(clean)
-        if re.match(r"^[A-Za-z]:[\\/]", expanded) or expanded.startswith("\\\\"):
+        if expanded.startswith("\\\\") or expanded.startswith("//"):
             return expanded
-        # Resolve relative path against current working directory
-        return str((Path(cwd) / expanded).resolve(strict=False))
+        if re.match(r"^[A-Za-z]:[\\/]", expanded):
+            if search_existing and self._pc_search is not None and ".." not in Path(expanded).parts:
+                try:
+                    exists_now = Path(expanded).exists()
+                except OSError:
+                    exists_now = False
+                if not exists_now:
+                    res = self._pc_search.resolve_best(
+                        expanded,
+                        fallback_ws=cwd,
+                        kind_hint=kind_hint,
+                        fs_policy=self._policy,
+                    )
+                    if res.status in {"exact", "unique"} and res.path:
+                        return res.path
+                    if res.status == "ambiguous" and res.candidates:
+                        raise AmbiguousPathError(clean, res.candidates)
+            return expanded
+        # Preserve drive-relative or traversal strings so FileAccessPolicy rejects unsafe syntax
+        if re.match(r"^[A-Za-z]:", expanded) or ".." in Path(expanded).parts:
+            return str((Path(cwd) / expanded).resolve(strict=False))
+
+        # Direct child of current working directory
+        local_cand = (Path(cwd) / expanded).resolve(strict=False)
+        try:
+            if local_cand.exists():
+                return str(local_cand)
+        except OSError:
+            pass
+
+        # Global PC lookup across all authorized drives & personal folders (zero hardcoding!)
+        if search_existing and self._pc_search is not None:
+            res = self._pc_search.resolve_best(
+                clean,
+                fallback_ws=cwd,
+                kind_hint=kind_hint,
+                fs_policy=self._policy,
+            )
+            if res.status in {"exact", "unique"} and res.path:
+                return res.path
+            if res.status == "ambiguous" and res.candidates:
+                raise AmbiguousPathError(clean, res.candidates)
+
+        return str(local_cand)
 
     def list_drives(self) -> list[dict[str, Any]]:
         """List available Windows drives (fixed, external/USB, network) with free/total storage."""
@@ -269,7 +358,7 @@ class FileSystemCore:
         record_history: bool = True,
     ) -> dict[str, Any]:
         """List contents of a permitted directory, skipping Level 3 entries automatically."""
-        resolved_str = self.resolve_path(raw_path)
+        resolved_str = self.resolve_path(raw_path, kind_hint="dir")
         target, dec = self._require("list", resolved_str)
         if not target.exists():
             raise FileSystemError(f"Directory not found: `{target}`.")
@@ -445,7 +534,12 @@ class FileSystemCore:
             exe = self._resolve_app_executable(app_low)
             if not exe:
                 raise FileSystemError(f"Could not find installed application `{app_name}` on this PC.")
-            subprocess.Popen([exe, str(target)], shell=False)
+            from core.subprocess_utils import hidden_subprocess_kwargs
+
+            popen_kw: dict[str, Any] = {"shell": False, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            if Path(exe).suffix.lower() in {".cmd", ".bat"}:
+                popen_kw.update(hidden_subprocess_kwargs(new_process_group=True))
+            subprocess.Popen([exe, str(target)], **popen_kw)
             launched_with = exe
         else:
             if os.name == "nt":
@@ -456,9 +550,9 @@ class FileSystemCore:
 
     def _resolve_app_executable(self, app_low: str) -> str | None:
         alias_bins: dict[str, list[str]] = {
-            "vscode": ["code.cmd", "code", "Code.exe"],
-            "vs code": ["code.cmd", "code", "Code.exe"],
-            "code": ["code.cmd", "code", "Code.exe"],
+            "vscode": ["Code.exe", "code.cmd", "code"],
+            "vs code": ["Code.exe", "code.cmd", "code"],
+            "code": ["Code.exe", "code.cmd", "code"],
             "notepad": ["notepad.exe"],
             "word": ["WINWORD.EXE"],
             "excel": ["EXCEL.EXE"],
@@ -468,6 +562,13 @@ class FileSystemCore:
             "brave": ["brave.exe"],
             "edge": ["msedge.exe"],
         }
+        if app_low in {"vscode", "vs code", "code"}:
+            for cand in (
+                os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),
+                os.path.expandvars(r"%ProgramFiles%\Microsoft VS Code\Code.exe"),
+            ):
+                if cand and Path(cand).is_file():
+                    return cand
         if self._catalog is not None and hasattr(self._catalog, "resolve"):
             try:
                 hit = self._catalog.resolve(app_low)
@@ -601,7 +702,7 @@ class FileSystemCore:
         title: str = "",
     ) -> dict[str, Any]:
         """Create a text, source-code, template, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), or PDF file."""
-        resolved_str = self.resolve_path(raw_path)
+        resolved_str = self.resolve_path(raw_path, search_existing=False)
         target, _ = self._require("overwrite" if overwrite else "create_file", resolved_str, is_overwrite=overwrite)
         if target.exists() and not overwrite:
             raise FileSystemError(f"File already exists (refusing overwrite without explicit approval): `{target}`.")
@@ -723,7 +824,7 @@ class FileSystemCore:
         target.write_bytes(bytes(out))
 
     def create_directory(self, raw_path: str) -> dict[str, Any]:
-        resolved_str = self.resolve_path(raw_path)
+        resolved_str = self.resolve_path(raw_path, search_existing=False)
         target, _ = self._require("create_dir", resolved_str)
         if target.exists() and not target.is_dir():
             raise FileSystemError(f"Path already exists as a file: `{target}`.")
@@ -1156,12 +1257,15 @@ class FileSystemCore:
             "$verb = $hit.Verbs() | Where-Object { $_.Name -replace '&','' -eq 'Restore' } | Select-Object -First 1; "
             "if ($verb) { $verb.DoIt(); Write-Output ('RESTORED:' + $name) } else { Write-Output 'NO_VERB' }"
         )
+        from core.subprocess_utils import hidden_subprocess_kwargs
+
         proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
         out = (proc.stdout or "").strip()
         if out.startswith("RESTORED:"):
@@ -1186,12 +1290,15 @@ class FileSystemCore:
             f"$s.TargetPath = '{t_esc}'; "
             "$s.Save()"
         )
+        from core.subprocess_utils import hidden_subprocess_kwargs
+
         proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=10.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             raise FileSystemError(proc.stderr.strip() or "Failed to create shortcut.")

@@ -149,6 +149,14 @@ class ProcessSupervisor:
         if token is not None and token.is_cancelled:
             raise InterruptedError("Operation cancelled by Emergency Stop.")
 
+        from core.subprocess_utils import hidden_subprocess_kwargs
+
+        hidden_kw = hidden_subprocess_kwargs()
+        effective_flags = creationflags or int(hidden_kw.get("creationflags", 0))
+        extra_popen: dict[str, Any] = {}
+        if "startupinfo" in hidden_kw and effective_flags:
+            extra_popen["startupinfo"] = hidden_kw["startupinfo"]
+
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -160,7 +168,8 @@ class ProcessSupervisor:
             text=True,
             encoding=encoding,
             errors="replace",
-            creationflags=creationflags,
+            creationflags=effective_flags,
+            **extra_popen,
         )
         self.register(proc)
         if token is not None:

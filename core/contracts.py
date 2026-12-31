@@ -108,6 +108,15 @@ class ActionProposal(BaseModel):
         "fs_close_window",
         "fs_allow_folder_access",
         "mic_release_app",
+        "gdrive_create_folder",
+        "gdrive_create_file",
+        "gdrive_upload",
+        "gdrive_edit_file",
+        "gdrive_rename",
+        "gdrive_move",
+        "gdrive_share",
+        "gdrive_unshare",
+        "gdrive_trash",
     ]
     risk_tier: RiskTier = RiskTier.TIER_1_CONFIRM_REQUIRED
     target_path: str

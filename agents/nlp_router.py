@@ -36,9 +36,35 @@ _INLINE_VERB_SYNONYMS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:put\s+on|throw\s+on|queue\s+up)\b", flags=re.I), "play"),
 )
 
+# Common minor spelling mistakes in commands, container words, special folders & voice STT "dot <ext>".
+_COMMON_TYPO_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:opne|opn|oepn|opem|openm)\b", flags=re.I), "open"),
+    (re.compile(r"^(?:launc|lauch|lanuch|luanch)\b", flags=re.I), "launch"),
+    (re.compile(r"\b(?:uplaod|uplod|upoad|uload|uploa)\b", flags=re.I), "upload"),
+    (re.compile(r"\b(?:downlaod|downlod|dwonload|donwload)\b", flags=re.I), "download"),
+    (re.compile(r"^(?:serch|saerch|seach|sarch)\b", flags=re.I), "search"),
+    (re.compile(r"^(?:fnd|fidn)\b", flags=re.I), "find"),
+    (re.compile(r"^(?:creat|crate|cerate)\b", flags=re.I), "create"),
+    (re.compile(r"^(?:renmae|renam|rname)\b", flags=re.I), "rename"),
+    (re.compile(r"\b(?:fodler|floder|foldr|flder)\b", flags=re.I), "folder"),
+    (re.compile(r"\b(?:directry|directoy|direcotry)\b", flags=re.I), "directory"),
+    (re.compile(r"\bflie\b", flags=re.I), "file"),
+    (re.compile(r"\b(?:dowloads|downlaods|downlods|dwonloads)\b", flags=re.I), "downloads"),
+    (re.compile(r"\b(?:desktp|dekstop|deskotp|dsktop)\b", flags=re.I), "desktop"),
+    (re.compile(r"\b(?:documnts|docuemnts|docments|dcouments)\b", flags=re.I), "documents"),
+    (re.compile(r"\b(?:picturs|picutres|pictrues)\b", flags=re.I), "pictures"),
+    (
+        re.compile(
+            r"\s+dot\s+(pdf|pptx?|docx?|xlsx?|csv|txt|md|py|ipynb|js|ts|tsx|jsx|html?|css|json|ya?ml|xml|png|jpe?g|webp|mp4|mp3|wav|zip|rar|7z)\b",
+            flags=re.I,
+        ),
+        r".\1",
+    ),
+)
+
 
 def normalize_human_input(raw_text: str) -> str:
-    """Strip conversational greetings/politeness/fillers and normalize casual verb synonyms."""
+    """Strip conversational greetings/politeness/fillers, fix minor command typos, and normalize verb synonyms."""
     text = raw_text.strip()
     if not text or text.startswith("/"):
         return text
@@ -62,6 +88,10 @@ def normalize_human_input(raw_text: str) -> str:
                 text = updated
             else:
                 break
+
+    for pat, repl in _COMMON_TYPO_FIXES:
+        if pat.search(text):
+            text = pat.sub(repl, text)
 
     for pat, repl in _VERB_SYNONYMS:
         if pat.match(text):

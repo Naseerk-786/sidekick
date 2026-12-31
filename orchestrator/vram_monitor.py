@@ -87,7 +87,8 @@ def _parse_nvidia_smi_csv(stdout: str) -> VRAMSnapshot | None:
 
 
 def _probe_nvidia_smi() -> VRAMSnapshot | None:
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    from core.subprocess_utils import hidden_subprocess_kwargs
+
     try:
         proc = subprocess.run(
             [
@@ -96,11 +97,12 @@ def _probe_nvidia_smi() -> VRAMSnapshot | None:
                 "--format=csv,noheader,nounits",
             ],
             shell=False,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=2,
-            creationflags=creation_flags,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

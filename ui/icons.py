@@ -169,6 +169,15 @@ _SVG_PATHS: dict[str, str] = {
         '<polyline points="7 10 12 15 17 10"/>'
         '<line x1="12" y1="15" x2="12" y2="3"/>'
     ),
+    "power": (
+        '<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>'
+        '<line x1="12" y1="2" x2="12" y2="12"/>'
+    ),
+    "image": (
+        '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>'
+        '<circle cx="8.5" cy="8.5" r="1.5"/>'
+        '<polyline points="21 15 16 10 5 21"/>'
+    ),
 }
 
 

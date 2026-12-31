@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import inspect
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Callable
@@ -17,6 +19,7 @@ from agents.app_discovery import AppCatalog
 from agents.code_buddy import CodeBuddyAgent
 from agents.coordinator import RuleCoordinator
 from agents.filesystem_agent import FileSystemAgent
+from agents.gdrive_agent import GDriveAgent
 from agents.git_tools import GitToolsAgent
 from agents.github_agent import GitHubAgent
 from agents.gmail_agent import GmailAgent
@@ -46,6 +49,7 @@ from filesystem.fs_docs_media import FileDocsMediaService
 from filesystem.fs_monitor import FileMonitorService
 from filesystem.fs_search_org import FileSearchOrganizer
 from filesystem.fs_state import FileSystemState
+from integrations.gdrive_service import GDriveService
 from integrations.github_service import GitHubCLIService
 from integrations.gmail_service import GmailService
 from memory.visual_kb import VisualKnowledgeBase
@@ -234,10 +238,26 @@ def build_application(
     audit_cfg = Path(cfg.audit_log_path)
     audit_path = audit_cfg if audit_cfg.is_absolute() else (BASE_DIR / audit_cfg)
 
+    pc_search = PCFileSearch(
+        search_roots=cfg.search_roots or allowed_roots,
+        include_dynamic_drives=bool(cfg.filesystem.allow_dynamic_data_drives),
+    )
+
+    # Expand PolicyEngine read_roots with all authorized non-system user folders & non-C drives
+    # discovered by PCFileSearch (never C:\ root, Windows, Program Files, or AppData).
+    expanded_read_roots = list(cfg.search_roots or [])
+    if cfg.filesystem.allow_dynamic_data_drives:
+        seen_rr = {str(Path(os.path.expandvars(r)).resolve(strict=False)).lower() for r in expanded_read_roots if r.strip()}
+        for root_p in pc_search.resolved_roots():
+            rk = str(root_p).lower()
+            if rk not in seen_rr:
+                seen_rr.add(rk)
+                expanded_read_roots.append(str(root_p))
+
     policy = PolicyEngine(
         allowed_roots=allowed_roots,
         private_folders=private_folders,
-        read_roots=cfg.search_roots,
+        read_roots=expanded_read_roots,
         blocked_write_roots=cfg.blocked_write_roots,
     )
     audit = AuditLogger(audit_path)
@@ -250,7 +270,6 @@ def build_application(
 
     executables = cfg.executables.as_dict()
     catalog = app_catalog or AppCatalog(executables=executables)
-    pc_search = PCFileSearch(search_roots=cfg.search_roots or allowed_roots)
 
     sem_cfg = cfg.semantic_router
     phrases_raw = Path(sem_cfg.learned_phrases_path)
@@ -346,6 +365,7 @@ def build_application(
         event_bus=bus,
         snip_dir=kb_dir / "snips",
         poll_interval_sec=p3.clipboard_poll_interval_sec,
+        auto_poll=p3.clipboard_auto_trigger,
     )
     registry.register_agent(
         CodeBuddyAgent(
@@ -463,6 +483,27 @@ def build_application(
         )
     )
 
+    # Google Drive Desktop OAuth (Read, Edit, Upload, Organize, Share) + Windows Credential Manager
+    gd = cfg.gdrive
+    gdrive_service = GDriveService(
+        credentials_path=gd.credentials_path,
+        fallback_credentials_dir=gd.fallback_credentials_dir,
+        scopes=gd.scopes,
+        keyring_service=gd.keyring_service,
+        keyring_account=gd.keyring_account,
+        download_dir=gd.download_dir,
+    )
+    registry.register_agent(
+        GDriveAgent(
+            policy,
+            audit,
+            gdrive_service=gdrive_service,
+            model_router=model_router,
+            pc_search=pc_search,
+            max_results_default=gd.max_results_default,
+        )
+    )
+
     # GitHub CLI (`gh`) Integration (reuses authenticated `gh` session; HITL approval for external writes)
     gh_cfg = cfg.github
     gh_service = GitHubCLIService(
@@ -500,6 +541,7 @@ def build_application(
         fs_policy,
         fs_state,
         app_catalog=catalog,
+        pc_search=pc_search,
         low_storage_warn_pct=fs_cfg.low_storage_warn_pct,
     )
     fs_search_org = FileSearchOrganizer(fs_core)
@@ -605,8 +647,37 @@ def _wire_hotkey_bus(bus: EventBus, bridge: HotkeySignalBridge) -> None:
     bus.subscribe("system", _on_system_event)
 
 
+def _acquire_single_instance_mutex() -> int | None:
+    """Prevent duplicate Sidekick background instances on Windows (returns mutex handle or None if already running)."""
+    if sys.platform != "win32":
+        return 1
+    if os.environ.get("SIDEKICK_ALLOW_MULTIPLE") == "1" or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+        return 1
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_bool
+        handle = k32.CreateMutexW(None, False, "Local\\SidekickDesktopAssistantSingleton")
+        if not handle:
+            return 1
+        err = ctypes.get_last_error()
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return None
+        return int(handle)
+    except Exception:
+        return 1
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
+    mutex_handle = _acquire_single_instance_mutex()
+    if mutex_handle is None:
+        logger.info("Sidekick is already running; skipping duplicate launch.")
+        return 0
+
     config, warnings = load_config_with_warnings(DEFAULT_CONFIG_PATH)
     for warn in warnings:
         logger.warning("%s", warn)
@@ -628,6 +699,10 @@ def main() -> int:
         ui_cfg={
             **config.ui.model_dump(),
             "voice_reply_enabled": config.part4_voice_afk.voice_reply_enabled,
+            "gemini_live_enabled": config.part4_voice_afk.gemini_live_enabled,
+            "gemini_live_model": config.part4_voice_afk.gemini_live_model,
+            "gemini_live_voice": config.part4_voice_afk.gemini_live_voice,
+            "clipboard_auto_trigger": config.part3_visual.clipboard_auto_trigger,
             "auto_start_ollama": config.part2_orchestrator.auto_start_ollama,
         },
         on_quit_callback=registry.stop_triggers,
@@ -647,8 +722,19 @@ def main() -> int:
     bridge.task_progress.connect(shell.handle_task_progress_event)
 
     def _cleanup() -> None:
+        if shell._live_voice is not None:
+            shell._live_voice.stop()
+        shell._voice_tts.stop()
         shell.drawer.shutdown()
         registry.stop_triggers()
+        if sys.platform == "win32" and isinstance(mutex_handle, int) and mutex_handle > 1:
+            try:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                k32.CloseHandle.restype = ctypes.c_bool
+                k32.CloseHandle(mutex_handle)
+            except Exception:
+                pass
 
     registry.start_triggers()
     shell.show()

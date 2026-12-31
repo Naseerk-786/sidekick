@@ -52,7 +52,7 @@ class WakeWordWatcher(BaseTrigger):
         sample_rate: int = 16000,
         frame_samples: int = 1280,
         vad_rms_threshold: float = 0.007,
-        vad_silence_sec: float = 0.75,
+        vad_silence_sec: float = 0.50,
         vad_max_utterance_sec: float = 8.0,
         direct_voice_mode: bool = False,
         play_chime: bool = True,

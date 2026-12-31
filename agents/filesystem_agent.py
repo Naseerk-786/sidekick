@@ -14,7 +14,7 @@ from core.contracts import (
     RiskTier,
 )
 from core.ports import BaseAgent, BaseModelRouter
-from filesystem.fs_core import FileSystemCore, FileSystemError, _human_size
+from filesystem.fs_core import AmbiguousPathError, FileSystemCore, FileSystemError, _human_size
 from filesystem.fs_docs_media import FileDocsMediaService
 from filesystem.fs_monitor import FileMonitorService
 from filesystem.fs_search_org import FileSearchOrganizer
@@ -247,7 +247,7 @@ class FileSystemAgent(BaseAgent):
 
             # --- Create / Read / Edit / Versions / Undo ---
             if intent == "fs_create_file":
-                raw_p = self._core.resolve_path(str(ctx.get("path") or ""))
+                raw_p = self._core.resolve_path(str(ctx.get("path") or ""), search_existing=False)
                 overwrite = bool(ctx.get("overwrite", False))
                 target, dec = self._core._require("overwrite" if overwrite else "create_file", raw_p, is_overwrite=overwrite)
                 return self._propose(
@@ -264,7 +264,7 @@ class FileSystemAgent(BaseAgent):
                     access_note=dec.reason,
                 )
             if intent == "fs_create_dir":
-                raw_p = self._core.resolve_path(str(ctx.get("path") or ""))
+                raw_p = self._core.resolve_path(str(ctx.get("path") or ""), search_existing=False)
                 target, dec = self._core._require("create_dir", raw_p)
                 return self._propose(
                     kind="fs_create_dir",
@@ -426,7 +426,7 @@ class FileSystemAgent(BaseAgent):
                 )
             if intent == "fs_shortcut":
                 tgt, _ = self._core._require("read", self._core.resolve_path(str(ctx.get("target") or "")))
-                lnk, dec = self._core._require("shortcut", self._core.resolve_path(str(ctx.get("link_path") or "")))
+                lnk, dec = self._core._require("shortcut", self._core.resolve_path(str(ctx.get("link_path") or ""), search_existing=False))
                 return self._propose(
                     kind="fs_shortcut",
                     target_path=str(lnk),
@@ -557,7 +557,7 @@ class FileSystemAgent(BaseAgent):
             if intent == "fs_archive_create":
                 srcs = [str(self._core._require("read", self._core.resolve_path(s))[0]) for s in (ctx.get("sources") or [cwd])]
                 dest_raw = str(ctx.get("dest") or f"{srcs[0]}.zip")
-                dest, dec = self._core._require("archive_create", self._core.resolve_path(dest_raw), is_bulk=len(srcs) > 1)
+                dest, dec = self._core._require("archive_create", self._core.resolve_path(dest_raw, search_existing=False), is_bulk=len(srcs) > 1)
                 return self._propose(
                     kind="fs_archive_create",
                     target_path=str(dest),
@@ -645,6 +645,38 @@ class FileSystemAgent(BaseAgent):
                     payload={"interval_minutes": mins, "compress": bool(ctx.get("compress", True))},
                     access_note=dec.reason,
                 )
+
+        except AmbiguousPathError as exc:
+            sub_map = {
+                "fs_list": "ls",
+                "fs_open_explorer": "explorer",
+                "fs_open_file": "open",
+                "fs_read_file": "read",
+                "fs_preview": "preview",
+                "fs_summarize": "summarize",
+                "fs_metadata": "info",
+                "fs_folder_stats": "stats",
+                "fs_delete_recycle": "delete",
+                "fs_duplicate": "duplicate",
+                "fs_backup": "backup",
+                "fs_organize": "organize",
+                "fs_watch_start": "watch",
+            }
+            sub_cmd = sub_map.get(intent, "open")
+            lines = [f"Found **{len(exc.candidates)}** matches for `{exc.query}` across your PC — pick one:"]
+            chips: list[str] = []
+            for idx, c in enumerate(exc.candidates[:6], start=1):
+                cpath = str(getattr(c, "path", c))
+                lines.append(f"{idx}. `{cpath}`")
+                if len(chips) < 4:
+                    chips.append(f'/fs {sub_cmd} "{cpath}"')
+            return AgentResponse(
+                message="\n".join(lines),
+                agent_id=self.manifest.agent_id,
+                trace=[f"FileSystem: Ambiguous global path '{exc.query}' ({len(exc.candidates)} matches)"],
+                ok=False,
+                metadata={"quick_chips": chips} if chips else {},
+            )
 
         except FileSystemError as exc:
             is_l3 = "level 3" in str(exc).lower() or "blocked" in str(exc).lower()
@@ -947,6 +979,38 @@ class FileSystemAgent(BaseAgent):
                     agent_id=self.manifest.agent_id,
                     ok=True,
                 )
+        except AmbiguousPathError as exc:
+            sub_map = {
+                "fs_list": "ls",
+                "fs_open_explorer": "explorer",
+                "fs_open_file": "open",
+                "fs_read_file": "read",
+                "fs_preview": "preview",
+                "fs_summarize": "summarize",
+                "fs_metadata": "info",
+                "fs_folder_stats": "stats",
+                "fs_delete_recycle": "delete",
+                "fs_duplicate": "duplicate",
+                "fs_backup": "backup",
+                "fs_organize": "organize",
+                "fs_watch_start": "watch",
+            }
+            sub_cmd = sub_map.get(intent, "open")
+            lines = [f"Found **{len(exc.candidates)}** matches for `{exc.query}` across your PC — pick one:"]
+            chips: list[str] = []
+            for idx, c in enumerate(exc.candidates[:6], start=1):
+                cpath = str(getattr(c, "path", c))
+                lines.append(f"{idx}. `{cpath}`")
+                if len(chips) < 4:
+                    chips.append(f'/fs {sub_cmd} "{cpath}"')
+            return AgentResponse(
+                message="\n".join(lines),
+                agent_id=self.manifest.agent_id,
+                trace=[f"FileSystem: Ambiguous global path '{exc.query}' ({len(exc.candidates)} matches)"],
+                ok=False,
+                metadata={"quick_chips": chips} if chips else {},
+            )
+
         except FileSystemError as exc:
             self._audit.record(
                 action_type=kind,
@@ -1002,7 +1066,7 @@ class FileSystemAgent(BaseAgent):
         )
 
     def _handle_list(self, raw_path: str, *, show_hidden: bool = False, sort_by: str = "name", record_history: bool = True) -> AgentResponse:
-        resolved = self._core.resolve_path(raw_path)
+        resolved = self._core.resolve_path(raw_path, kind_hint="dir")
         dec = self.fs_policy.classify_path(resolved)
         if dec.access_level == AccessLevel.LEVEL_2_APPROVAL_REQUIRED and dec.canonical_path:
             return self._propose(

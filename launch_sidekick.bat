@@ -17,5 +17,9 @@ if /i "%~1"=="--console" (
     exit /b %ERRORLEVEL%
 )
 
-start "" /D "%CD%" "%PYTHONW%" "%APP%" %*
+if exist "%CD%\launch_sidekick.vbs" (
+    start "" wscript.exe //B //Nologo "%CD%\launch_sidekick.vbs"
+) else (
+    start "" /B /D "%CD%" "%PYTHONW%" "%APP%" %*
+)
 endlocal

@@ -94,14 +94,37 @@ def extract_drive_or_location(
         cleaned = re.sub(r"\b(?:in|on|at|to|into|under|inside)\s*$", "", cleaned.strip(), flags=re.I).strip()
         return probed, re.sub(r"\s+", " ", cleaned).strip()
 
-    # 2. "inside <folder> on D drive"
+    # 2. "inside <folder> on D drive" — skip app names preceded by "open/launch in <app> in D drive"
+    _APP_WORDS = {
+        "vscode",
+        "code",
+        "antigravity",
+        "cursor",
+        "notepad",
+        "explorer",
+        "chrome",
+        "brave",
+        "edge",
+        "firefox",
+        "pycharm",
+        "zed",
+        "terminal",
+        "powershell",
+        "word",
+        "excel",
+        "powerpoint",
+        "obsidian",
+    }
     m_sub = _PREPOSED_DRIVE_SUBFOLDER_RE.search(text)
     if m_sub:
         folder = m_sub.group(1).strip()
         drive = m_sub.group(2).upper()
-        base = f"{drive}:\\{folder}"
-        stripped = (text[: m_sub.start()] + " " + text[m_sub.end() :]).strip()
-        return base, re.sub(r"\s+", " ", stripped).strip()
+        prefix_before = text[: m_sub.start()].rstrip().lower()
+        preceded_by_open = bool(re.search(r"\b(?:open|launch)(?:ed)?(?:\s+it)?$", prefix_before))
+        if folder.lower() not in _APP_WORDS and not preceded_by_open:
+            base = f"{drive}:\\{folder}"
+            stripped = (text[: m_sub.start()] + " " + text[m_sub.end() :]).strip()
+            return base, re.sub(r"\s+", " ", stripped).strip()
 
     # 3. "on D drive" / "in my D drive" / "drive D"
     m_drv = _DRIVE_PHRASE_RE.search(text)
@@ -217,8 +240,18 @@ def parse_create_file_intent(
     norm_text: str,
     fallback_ws: str,
     detect_app_fn,
+    *,
+    pc_search: Any | None = None,
+    writable_fallback: str | None = None,
 ) -> dict[str, Any] | None:
-    """Parse natural file-creation commands ('create a file notes.md on D drive', 'touch app.py')."""
+    """Parse natural file-creation commands globally in any word order.
+
+    Handles e.g.:
+      - 'create a file notes.md on D drive'
+      - 'make a file name python.ipynb and open in vscode in d drive'
+      - 'create test.py inside dl practical folder and open in vscode'
+      - 'touch app.py'
+    """
     lower = norm_text.lower()
     if not re.search(
         rf"\b(?:create|make|new|add|touch)\s+(?:(?:a|an)\s+)?{_FILE_ADJECTIVES}file\b|^touch\s+",
@@ -227,14 +260,21 @@ def parse_create_file_intent(
         return None
 
     open_in = detect_app_fn(norm_text)
+
+    # 1. Extract explicit drive/location FIRST so trailing phrases like
+    #    '... and open in vscode in d drive' NEVER swallow 'in d drive'!
+    base_text = norm_text.strip().rstrip(".!?")
+    loc_path, without_loc = extract_drive_or_location(base_text, fallback_ws=fallback_ws)
+
+    # 2. Strip 'and open [it] in/with <app>' clause cleanly
     cleaned = re.sub(
-        r"\s+(?:and\s+)?(?:open|launch)(?:ed)?\s+(?:it\s+)?(?:in|with)\s+[A-Za-z0-9_.+\- ]+$",
+        r"\s+(?:and\s+)?(?:open|launch)(?:ed)?\s+(?:it\s+)?(?:in|with)\s+[A-Za-z0-9_.+\- ]+?$",
         "",
-        norm_text.strip().rstrip(".!?"),
+        without_loc,
         flags=re.I,
     ).strip()
 
-    # Optional inline content: 'with content "..."' or 'saying "..."'
+    # 3. Optional inline content: 'with content "..."' or 'saying "..."'
     content = ""
     m_content = re.search(
         r"\s+(?:with\s+content|containing|saying|with\s+text)\s+(?:\"([^\"]*)\"|'([^']*)'|(.+))$",
@@ -245,22 +285,47 @@ def parse_create_file_intent(
         content = (m_content.group(1) or m_content.group(2) or m_content.group(3) or "").strip()
         cleaned = cleaned[: m_content.start()].strip()
 
-    loc_path, remainder = extract_drive_or_location(cleaned, fallback_ws=fallback_ws)
+    # 4. If no drive/special folder was matched yet, check for a named PC folder like
+    #    'in dl practical folder' or 'inside skycast' and resolve it globally via PCFileSearch!
+    if loc_path is None and pc_search is not None:
+        m_named_dir = re.search(
+            r"\s+(?:in|inside|into|under)\s+(?:(?:my|the)\s+)?(.+?)(?:\s+(?:folder|directory|dir|project))?$",
+            cleaned,
+            flags=re.I,
+        )
+        if m_named_dir:
+            dir_cand = m_named_dir.group(1).strip().strip("\"'")
+            if dir_cand and not Path(dir_cand).suffix:
+                hits = pc_search.search(dir_cand, extra_roots=[fallback_ws], limit=5, min_score=0.65, kind_preference="dir")
+                dir_hits = [h for h in hits if h.kind == "dir"]
+                if dir_hits and dir_hits[0].score >= 0.72:
+                    loc_path = dir_hits[0].path
+                    cleaned = cleaned[: m_named_dir.start()].strip()
+
+    # 5. Extract filename, cleanly skipping 'name' / 'named' / 'called' / 'titled' / 'with name'
     m_name = re.search(
-        rf"(?:(?:create|make|new|add)\s+(?:(?:a|an)\s+)?{_FILE_ADJECTIVES}file|touch)\s+(?:(?:called|named)\s+)?[\"']?([A-Za-z0-9_.\-]+)[\"']?",
-        remainder,
+        rf"(?:(?:create|make|new|add)\s+(?:(?:a|an)\s+)?{_FILE_ADJECTIVES}file|touch)\s+"
+        r"(?:(?:(?:with|of)\s+)?(?:called|named|name|titled)\s+)?[\"']?([A-Za-z0-9_.\-]+)[\"']?",
+        cleaned,
         flags=re.I,
     )
     filename = m_name.group(1).strip() if m_name else ""
-    if filename.lower() in {"in", "on", "at", "into", "inside", "named", "called"}:
+    if filename.lower() in {"in", "on", "at", "into", "inside", "named", "called", "name", "titled", "with", "and", "open"}:
         filename = ""
 
+    # Fallback: scan for an explicit filename token with an extension (e.g. python.ipynb, notes.md)
+    if not filename:
+        m_ext = re.search(r"\b([A-Za-z0-9_\-]+\.[A-Za-z0-9]{1,8})\b", cleaned)
+        if m_ext:
+            filename = m_ext.group(1).strip()
+
+    effective_base = writable_fallback or fallback_ws
     if loc_path and Path(loc_path).suffix and not filename:
         target = loc_path
     elif loc_path and filename:
         target = str(Path(loc_path) / filename)
     elif filename:
-        target = str(Path(fallback_ws) / filename)
+        target = str(Path(effective_base) / filename)
     else:
         return None
 

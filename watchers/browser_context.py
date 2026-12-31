@@ -149,6 +149,8 @@ foreach ($w in $wins) {
 if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }
 """
     try:
+        from core.subprocess_utils import hidden_subprocess_kwargs
+
         enc = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
         proc = subprocess.run(
             [
@@ -164,7 +166,7 @@ if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out) -Compr
             capture_output=True,
             text=True,
             timeout=timeout_sec,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
         raw = (proc.stdout or "").strip()
         if not raw:

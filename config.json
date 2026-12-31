@@ -32,6 +32,8 @@
     "auto_collapse": true,
     "auto_hide_after_action": true,
     "compact_toolbars": true,
+    "show_status_strip": false,
+    "show_bubble_debug_badges": false,
     "default_mode": "auto",
     "default_interaction_mode": "text",
     "ensure_mic_on_launch": true
@@ -64,7 +66,8 @@
     "siglip_model": "google/siglip-base-patch16-384",
     "watch_interval_sec": 2.5,
     "max_edge_px": 1280,
-    "clipboard_poll_interval_sec": 1.5
+    "clipboard_poll_interval_sec": 1.5,
+    "clipboard_auto_trigger": false
   },
   "part4_voice_afk": {
     "whisper_model": "tiny.en",
@@ -77,6 +80,9 @@
     "wake_word_phrase": "hey sidekick",
     "wake_word_threshold": 0.55,
     "voice_reply_enabled": true,
+    "gemini_live_enabled": true,
+    "gemini_live_model": "models/gemini-live-1",
+    "gemini_live_voice": "Fola",
     "webhook_enabled": true,
     "webhook_host": "127.0.0.1",
     "webhook_port": 8765,
@@ -94,6 +100,17 @@
     "keyring_service": "Sidekick.Gmail",
     "keyring_account": "oauth_token_readonly",
     "max_results_default": 10
+  },
+  "gdrive": {
+    "credentials_path": "%LOCALAPPDATA%\\Sidekick\\secrets\\credentials.json",
+    "fallback_credentials_dir": "%LOCALAPPDATA%\\Sidekick\\credentials",
+    "scopes": [
+      "https://www.googleapis.com/auth/drive"
+    ],
+    "keyring_service": "Sidekick.GDrive",
+    "keyring_account": "oauth_token_drive",
+    "download_dir": "D:\\Sidekick Downloads\\Drive",
+    "max_results_default": 15
   },
   "github": {
     "gh_executable": "",
@@ -122,6 +139,7 @@
       "research": true,
       "afk_digest": true,
       "gmail": true,
+      "gdrive": true,
       "github": true,
       "filesystem": true
     },

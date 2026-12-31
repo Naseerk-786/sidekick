@@ -160,20 +160,15 @@ class OllamaProvider(BaseModelProvider):
                 if self._launcher is not None:
                     self._launcher(exe or "ollama")
                 else:
-                    creation_flags = 0
-                    if sys.platform == "win32":
-                        creation_flags = (
-                            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                            | getattr(subprocess, "DETACHED_PROCESS", 0)
-                            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                        )
+                    from core.subprocess_utils import hidden_subprocess_kwargs
+
                     subprocess.Popen(
                         [exe or "ollama", "serve"],
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        creationflags=creation_flags,
                         close_fds=True,
+                        **hidden_subprocess_kwargs(new_process_group=True),
                     )
                 self._auto_started_daemon = True
                 logger.info("Auto-launched headless local Ollama daemon (%s serve).", exe or "ollama")

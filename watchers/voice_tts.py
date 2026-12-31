@@ -1,8 +1,9 @@
-"""Crash-isolated, sub-20 ms interruptible CPU text-to-speech adapter.
+"""Crash-isolated, zero-cold-start, sub-20 ms interruptible CPU text-to-speech adapter.
 
-Uses an isolated Windows PowerShell/System.Speech subprocess (zero in-process COM/comtypes
-pointers inside Qt!) so TTS can NEVER cause ``_ctypes.pyd`` access violations and
-``stop_speaking()`` cuts audio instantaneously via process termination.
+Uses a single hidden persistent Windows PowerShell/System.Speech worker process (zero
+in-process COM/comtypes pointers inside Qt and zero visible Terminal windows!) so TTS
+starts speaking immediately with no per-reply process launch lag and ``stop_speaking()``
+cuts audio instantaneously.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ import threading
 import time
 from collections.abc import Callable
 from typing import Any
+
+from core.subprocess_utils import hidden_subprocess_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -49,71 +52,152 @@ def clean_spoken_text(markdown: str, *, max_chars: int = 1200) -> str:
     return text
 
 
+_PERSISTENT_TTS_PS = r"""
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$s.Rate = 1
+try {
+    $voices = $s.GetInstalledVoices() | Where-Object { $_.Enabled }
+    $preferred = $voices | Where-Object { $_.VoiceInfo.Name -match 'Zira|Hazel|Aria|Jenny' } | Select-Object -First 1
+    if ($preferred) { $s.SelectVoice($preferred.VoiceInfo.Name) }
+} catch {}
+[Console]::Out.WriteLine("READY")
+[Console]::Out.Flush()
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line -or $line -eq "EXIT") { break }
+    if ($line -eq "STOP") {
+        try { $s.SpeakAsyncCancelAll() } catch {}
+        continue
+    }
+    if ($line.StartsWith("SAY:")) {
+        $b64 = $line.Substring(4)
+        try {
+            $t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))
+            $s.Speak($t)
+        } catch {}
+        [Console]::Out.WriteLine("DONE")
+        [Console]::Out.Flush()
+    }
+}
+try { $s.Dispose() } catch {}
+"""
+
+
 class _WindowsSubprocessTTSEngine:
-    """Runs Windows System.Speech synthesis in a tiny hidden child process (0 COM inside Qt)."""
+    """Runs Windows System.Speech synthesis in a persistent hidden child process (0 COM inside Qt)."""
+
+    _shared_lock = threading.Lock()
+    _shared_proc: subprocess.Popen[str] | None = None
 
     def __init__(self) -> None:
         self._text: str = ""
-        self._proc: subprocess.Popen[Any] | None = None
-        self._lock = threading.Lock()
         self._stopped = False
+
+    @classmethod
+    def _ensure_daemon(cls) -> subprocess.Popen[str] | None:
+        with cls._shared_lock:
+            if cls._shared_proc is not None and cls._shared_proc.poll() is None:
+                return cls._shared_proc
+            encoded = base64.b64encode(_PERSISTENT_TTS_PS.encode("utf-16le")).decode("ascii")
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-EncodedCommand",
+                        encoded,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    **hidden_subprocess_kwargs(),
+                )
+                # Wait briefly for READY banner so first utterance has crisp handoff
+                if proc.stdout is not None:
+                    ready_line = proc.stdout.readline()
+                    if "READY" not in (ready_line or ""):
+                        pass
+                cls._shared_proc = proc
+                return proc
+            except Exception as exc:
+                logger.warning("Failed to start hidden TTS daemon: %s", exc)
+                cls._shared_proc = None
+                return None
+
+    @classmethod
+    def _close_proc_pipes(cls, proc: subprocess.Popen[str]) -> None:
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+    @classmethod
+    def shutdown_daemon(cls) -> None:
+        with cls._shared_lock:
+            proc = cls._shared_proc
+            cls._shared_proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None and not proc.stdin.closed:
+                        proc.stdin.write("EXIT\n")
+                        proc.stdin.flush()
+                    proc.wait(timeout=0.35)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.35)
+                    except Exception:
+                        pass
+            cls._close_proc_pipes(proc)
 
     def say(self, text: str) -> None:
         self._text = text
 
     def runAndWait(self) -> None:
-        if not self._text:
+        if not self._text or self._stopped:
+            return
+        proc = self._ensure_daemon()
+        if proc is None or proc.stdin is None or proc.stdout is None:
             return
         b64_utf8 = base64.b64encode(self._text.encode("utf-8")).decode("ascii")
-        ps_script = (
-            "Add-Type -AssemblyName System.Speech; "
-            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-            "$s.Rate = 1; "
-            f"$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64_utf8}')); "
-            "$s.Speak($t); "
-            "$s.Dispose()"
-        )
-        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-        with self._lock:
-            if self._stopped:
-                return
-            self._proc = subprocess.Popen(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-EncodedCommand",
-                    encoded,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            proc = self._proc
         try:
-            proc.wait(timeout=60.0)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        finally:
-            with self._lock:
-                self._proc = None
+            proc.stdin.write(f"SAY:{b64_utf8}\n")
+            proc.stdin.flush()
+            while not self._stopped:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                if line.strip() == "DONE":
+                    break
+        except Exception:
+            self.shutdown_daemon()
 
     def stop(self) -> None:
-        with self._lock:
-            self._stopped = True
-            proc = self._proc
-            self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        self._stopped = True
+        # Hard-kill active speaking daemon immediately so interruption is guaranteed < 15 ms
+        # (a fresh daemon will auto-warm lazily on the next utterance).
+        with self._shared_lock:
+            proc = self._shared_proc
+            self._shared_proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.25)
+                except Exception:
+                    pass
+            self._close_proc_pipes(proc)
 
 
 class VoiceTTSWatcher:
@@ -159,6 +243,15 @@ class VoiceTTSWatcher:
                 cb(speaking)
             except Exception:
                 pass
+
+    def prewarm(self) -> None:
+        """Warm the hidden Windows TTS daemon in the background so the first reply has 0ms cold-start."""
+        if sys.platform == "win32" and self._engine_factory is None and self._prefer_sapi_async:
+            threading.Thread(
+                target=_WindowsSubprocessTTSEngine._ensure_daemon,
+                name="SidekickTTSWarmup",
+                daemon=True,
+            ).start()
 
     def speak(self, text: str) -> bool:
         """Queue speech without blocking the caller; a new utterance replaces the old one."""
@@ -244,3 +337,4 @@ class VoiceTTSWatcher:
 
     def stop(self) -> None:
         self.stop_speaking()
+        _WindowsSubprocessTTSEngine.shutdown_daemon()

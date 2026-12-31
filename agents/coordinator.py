@@ -82,6 +82,75 @@ def get_process_rss_mb() -> float | None:
     return None
 
 
+_SHUTDOWN_EXACT = frozenset(
+    {
+        "/quit",
+        "/exit",
+        "/shutdown",
+        "/terminate",
+        "switch off",
+        "turn off",
+        "power off",
+        "shut down",
+        "shutdown",
+        "quit sidekick",
+        "exit sidekick",
+        "terminate sidekick",
+        "close sidekick",
+        "stop sidekick",
+        "sidekick switch off",
+        "sidekick turn off",
+        "sidekick power off",
+        "sidekick shut down",
+        "sidekick shutdown",
+        "sidekick quit",
+        "sidekick exit",
+        "sidekick terminate",
+        "switch off sidekick",
+        "turn off sidekick",
+        "power off sidekick",
+        "shut down sidekick",
+        "shutdown sidekick",
+        "hey sidekick switch off",
+        "hey sidekick turn off",
+        "hey sidekick power off",
+        "hey sidekick shut down",
+        "hey sidekick shutdown",
+        "hey sidekick quit",
+        "hey sidekick exit",
+        "hey sidekick terminate",
+        "hey sidekick close yourself",
+        "ok sidekick switch off",
+        "okay sidekick switch off",
+        "hi sidekick switch off",
+    }
+)
+
+_SHUTDOWN_EXCLUDE_RE = re.compile(
+    r"\b(?:mic|microphone|voice|eye|watch|screen|mode|pc|computer|laptop|windows|system|wifi|bluetooth|monitor|music|spotify|volume)\b",
+    flags=re.I,
+)
+
+
+def is_shutdown_command(text: str) -> bool:
+    """Return True when the user explicitly asks to silently switch off / terminate Sidekick."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    low_slash = raw.lower().strip()
+    if low_slash in {"/quit", "/exit", "/shutdown", "/terminate"}:
+        return True
+    cleaned = " ".join(re.sub(r"[.!?,;:'\"-]+", " ", low_slash).split())
+    if not cleaned or _SHUTDOWN_EXCLUDE_RE.search(cleaned):
+        return False
+    if cleaned in _SHUTDOWN_EXACT:
+        return True
+    # Catch polite variations like "please switch off sidekick now" or "hey sidekick please turn off"
+    stripped = re.sub(r"\b(?:please|now|completely|entirely|app|application|yourself)\b", " ", cleaned)
+    stripped = " ".join(stripped.split())
+    return stripped in _SHUTDOWN_EXACT
+
+
 class RuleCoordinator(BaseCoordinator):
     """Deterministic slash + natural-language coordinator with universal launcher & multi-turn history."""
 
@@ -148,7 +217,7 @@ class RuleCoordinator(BaseCoordinator):
     def bind_model_router(self, model_router: BaseModelRouter | None) -> None:
         """Attach or swap a Part 2 BaseModelRouter orchestrator at runtime."""
         self._model_router = model_router
-        for agent_id in ("code_buddy", "research", "afk_digest", "gmail", "github", "filesystem"):
+        for agent_id in ("code_buddy", "research", "afk_digest", "gmail", "gdrive", "github", "filesystem"):
             ag = self._registry.get_agent(agent_id)
             if ag is not None and hasattr(ag, "bind_model_router"):
                 ag.bind_model_router(model_router)
@@ -226,6 +295,58 @@ class RuleCoordinator(BaseCoordinator):
             return self._app_catalog
         ws_agent = self._registry.get_agent("workspace")
         return getattr(ws_agent, "app_catalog", None)
+
+    def _get_pc_search(self) -> Any | None:
+        ws_agent = self._registry.get_agent("workspace")
+        return getattr(ws_agent, "pc_search", None)
+
+    def _writable_fallback(self, fallback_ws: str) -> str:
+        """Prefer fallback_ws when writable under PolicyEngine; otherwise fall back to default_root (e.g. D:\\)."""
+        pol = self._get_policy()
+        if pol is not None:
+            ok, _res, _msg = pol.validate_path(fallback_ws, allow_read_roots=False)
+            if ok:
+                return fallback_ws
+            return self._default_root
+        return fallback_ws
+
+    def _search_pc_path_global(
+        self,
+        query: str,
+        fallback_ws: str,
+        *,
+        extra_roots: list[str] | None = None,
+    ) -> str | None:
+        """Globally resolve a folder or file name across authorized PC roots via BFS PCFileSearch."""
+        pc_search = self._get_pc_search()
+        if pc_search is None:
+            return None
+        from agents.pc_search import strip_pc_search_container_words
+
+        clean_q, kind_hint = strip_pc_search_container_words(query)
+        if not clean_q:
+            return None
+        roots = list(extra_roots or [])
+        if fallback_ws and fallback_ws not in roots:
+            roots.append(fallback_ws)
+        hits = pc_search.search(
+            clean_q,
+            extra_roots=roots,
+            limit=8,
+            min_score=0.58,
+            kind_preference=kind_hint,
+        )
+        pol = self._get_policy()
+        for h in hits:
+            if pol is not None:
+                in_scope, _res, _m = pol.validate_path(h.path, allow_read_roots=True)
+                if not in_scope or pol.is_private_path(h.path):
+                    continue
+            if kind_hint == "dir" and h.kind != "dir":
+                continue
+            if h.score >= 0.72:
+                return h.path
+        return None
 
     def _get_action_registry(self) -> AppActionRegistry:
         ws_agent = self._registry.get_agent("workspace")
@@ -305,6 +426,31 @@ class RuleCoordinator(BaseCoordinator):
                     "Part 1 already reserves `frames` on `AgentEvent`, `FrameRingBuffer`, and `PromptCopyCard`.",
                     agent_id="coordinator",
                     trace=["Coordinator: Received snap trigger", "Part 3 module not enabled"],
+                ),
+                workspace_path=event.workspace_path,
+            )
+
+        if event.trigger == "chat" and event.metadata.get("pasted_screenshot") and event.frames:
+            img_path = str(event.frames[-1])
+            if self._registry.resolve_intent("visual_explain_image") is not None:
+                return self._dispatch_and_track(
+                    "visual_explain_image",
+                    event,
+                    {
+                        "intent": "visual_explain_image",
+                        "image_path": img_path,
+                        "target_path": self._active_root(event.workspace_path),
+                    },
+                )
+            return self._record_turn(
+                trigger=event.trigger,
+                user_text=event.text or "[Pasted screenshot]",
+                intent="visual_explain_image",
+                response=AgentResponse(
+                    message="Enable `code_buddy` in `config.json` to analyze pasted screenshots.",
+                    agent_id="coordinator",
+                    trace=["Coordinator: Pasted screenshot received", "Part 3 module not enabled"],
+                    ok=False,
                 ),
                 workspace_path=event.workspace_path,
             )
@@ -431,6 +577,28 @@ class RuleCoordinator(BaseCoordinator):
 
         lower = text.lower()
         fallback_ws = self._active_root(event.workspace_path)
+
+        # Silent immediate app termination ("Hey Sidekick switch off", "switch off", "/quit", etc.)
+        if is_shutdown_command(text):
+            self._audit.record(
+                action_type="app_terminate",
+                target_path="sidekick",
+                risk_tier="tier_0",
+                decision="auto_allowed",
+                outcome="silent_shutdown",
+                agent_id="coordinator",
+            )
+            return AgentResponse(
+                message="",
+                agent_id="coordinator",
+                trace=["Coordinator: Silent shutdown triggered"],
+                metadata={
+                    "terminate_app": True,
+                    "silent": True,
+                    "stop_speaking": True,
+                    "workspace_path": fallback_ws,
+                },
+            )
 
         # Voice/chat speech barge-in and checkpoint approval commands
         clean_ctl = " ".join(re.sub(r"[.!?,;]+", " ", lower).split())
@@ -806,6 +974,11 @@ class RuleCoordinator(BaseCoordinator):
         if lower == "/gmail" or lower.startswith("/gmail "):
             g_arg = self._extract_arg(text, "/gmail").strip()
             return self._handle_gmail_slash(g_arg, event, fallback_ws)
+
+        if lower in {"/drive", "/gdrive"} or lower.startswith(("/drive ", "/gdrive ")):
+            prefix = "/gdrive" if lower.startswith("/gdrive") else "/drive"
+            gd_arg = self._extract_arg(text, prefix).strip()
+            return self._handle_gdrive_slash(gd_arg, event, fallback_ws)
 
         if lower in {"/gh", "/github"} or lower.startswith(("/gh ", "/github ")):
             prefix = "/github" if lower.startswith("/github") else "/gh"
@@ -1218,9 +1391,48 @@ class RuleCoordinator(BaseCoordinator):
                 },
             )
 
-        # 2. Natural-language file creation ("create a file notes.md on D drive", "touch app.py")
-        create_file_ctx = parse_create_file_intent(norm_text, fallback_ws, self._detect_app)
+        # 1b. Google Drive natural-language intents (checked before local create/mkdir when "google drive" / "gdrive" / "my drive" is named)
+        if self._registry.resolve_intent("gdrive_list") is not None:
+            gd_early = self._match_gdrive_nl(norm_text, original_text, fallback_ws)
+            if gd_early is not None:
+                gd_intent, gd_ctx = gd_early
+                return self._dispatch_and_track(gd_intent, event, gd_ctx)
+
+        # 2. Natural-language file creation ("create a file notes.md on D drive",
+        #    "make a file name python.ipynb and open in vscode in d drive", "touch app.py")
+        create_file_ctx = parse_create_file_intent(
+            norm_text,
+            fallback_ws,
+            self._detect_app,
+            pc_search=self._get_pc_search(),
+            writable_fallback=self._writable_fallback(fallback_ws),
+        )
         if create_file_ctx is not None:
+            target_str = str(create_file_ctx.get("target_path") or "")
+            pol = self._get_policy()
+            # If user explicitly targets a Level 1 personal folder (Desktop/Downloads/Documents/...)
+            # outside PolicyEngine's D:\-only root and FileSystemAgent is enabled, route through FileSystemAgent!
+            if (
+                target_str
+                and pol is not None
+                and self._registry.resolve_intent("fs_create_file") is not None
+                and not pol.validate_path(target_str, allow_read_roots=False)[0]
+            ):
+                fs_ag = self._registry.get_agent("filesystem")
+                fs_pol = getattr(fs_ag, "policy", None) if fs_ag is not None else None
+                if fs_pol is not None:
+                    ev_dec = fs_pol.evaluate("create", target_str)
+                    if ev_dec.level.value != "level_3_blocked":
+                        return self._dispatch_and_track(
+                            "fs_create_file",
+                            event,
+                            {
+                                "intent": "fs_create_file",
+                                "path": target_str,
+                                "content": str(create_file_ctx.get("content") or ""),
+                                "open_in": create_file_ctx.get("open_in"),
+                            },
+                        )
             return self._dispatch_and_track("workspace_create_file", event, create_file_ctx)
 
         # 3. Natural-language safe rename ("rename old.txt to new.txt")
@@ -1481,7 +1693,23 @@ class RuleCoordinator(BaseCoordinator):
             sem_intent, sem_ctx = semantic_hit
             return self._dispatch_and_track(sem_intent, event, sem_ctx)
 
-        # 6. Natural PC / D-drive file search
+        # 6. Natural PC / File Explorer / D-drive file search
+        m_exp_search = re.match(
+            r"^(?:open\s+file\s+explorer\s+and\s+)?search\s+(?:for\s+)?(.+?)\s+(?:in|using|via)\s+(?:windows\s+)?(?:file\s+)?explorer[?.!]*$",
+            norm_text,
+            flags=re.I,
+        )
+        if m_exp_search:
+            q_exp = m_exp_search.group(1).strip().strip("\"'")
+            matched_p = self._search_pc_path_global(q_exp, fallback_ws)
+            if matched_p:
+                return self._dispatch_and_track(
+                    "workspace_open",
+                    event,
+                    {"intent": "workspace_open", "target_path": matched_p, "app_name": "explorer"},
+                )
+            return self._dispatch_and_track("pc_search", event, {"intent": "pc_search", "query": q_exp})
+
         m_find_nl = (
             re.match(
                 r"^search\s+(?:(?:my|the)\s+)?(?:pc|computer|laptop|files|folders|d\s+drive|drive\s+d)\s+(?:for\s+)?(.+?)[?.!]*$",
@@ -1599,8 +1827,9 @@ class RuleCoordinator(BaseCoordinator):
                 ]
                 return resp
 
-        # 8. Stage 2 Seam: if Part 2 ModelRouter is attached, attempt AI Command Bridge
-        #    in Voice Mode OR for creative research/browser/screen phrasings so zero hardcoding is needed!
+        # 8. Stage 2 Seam: Unified AI Command Bridge for BOTH Voice Mode and Text Mode!
+        #    Gives Text Mode and Voice Mode identical global non-hardcoded intelligence while
+        #    preserving Part 2 ambiguous intent refinement (`sem.route_tier == "ambiguous"`).
         is_voice_turn = (
             event.trigger == "voice"
             or event.metadata.get("origin_trigger") == "voice"
@@ -1615,9 +1844,25 @@ class RuleCoordinator(BaseCoordinator):
                 flags=re.IGNORECASE,
             )
         )
+        pre_qa_tag, _ = explain_out_of_limits(original_text)
+        has_action_keywords = (
+            pre_qa_tag != "limit_llm_part2"
+            and "?" not in original_text
+            and bool(
+                re.search(
+                    r"\b(?:open|launch|start|create|make|new|find|search|locate|move|copy|rename|organize|"
+                    r"backup|zip|unzip|extract|folder|directory|file|drive|upload|download|share|mail|email|"
+                    r"gmail|inbox|github|repo|issue|pr|pull|push|git|play|music|spotify|youtube|browser|"
+                    r"tab|vscode|explorer|summary|summarize|notes|snap|screen|inspect|workspace)\b",
+                    original_text,
+                    flags=re.IGNORECASE,
+                )
+            )
+        )
+        looks_actionable_text = sem.route_tier != "ambiguous" and has_action_keywords
         if (
             self._model_router is not None
-            and (is_voice_turn or may_be_creative_research)
+            and (is_voice_turn or may_be_creative_research or looks_actionable_text)
             and not event.metadata.get("ai_command_mapped")
         ):
             bridged_resp = self._try_ai_voice_command_bridge(original_text, event, fallback_ws)
@@ -1625,7 +1870,6 @@ class RuleCoordinator(BaseCoordinator):
                 return bridged_resp
 
         if self._model_router is not None:
-            pre_qa_tag, _ = explain_out_of_limits(original_text)
             is_open_ended_qa = (
                 sem.route_tier != "ambiguous"
                 and (pre_qa_tag == "limit_llm_part2" or "?" in original_text)
@@ -1671,6 +1915,13 @@ class RuleCoordinator(BaseCoordinator):
                         *resp.trace,
                     ]
                     return resp
+
+            # If ambiguous refine_route returned no refined_intent on an actionable Text Mode request,
+            # run the exact same AI Command Bridge as Voice Mode for 100% Text/Voice parity!
+            if has_action_keywords and not event.metadata.get("ai_command_mapped"):
+                bridged_fallback = self._try_ai_voice_command_bridge(original_text, event, fallback_ws)
+                if bridged_fallback is not None:
+                    return bridged_fallback
 
             return self._record_turn(
                 trigger=event.trigger,
@@ -2142,7 +2393,7 @@ class RuleCoordinator(BaseCoordinator):
         return num, repo, " ".join(body_toks).strip()
 
     def _resolve_publish_folder(self, raw_folder: str, fallback_ws: str) -> str:
-        """Resolve an explicit path or bare folder name (checking workspace, D:\\, and 1-level D:\\ subdirs)."""
+        """Resolve an explicit path or bare folder name globally across all authorized PC roots."""
         cleaned = raw_folder.strip().strip("\"'").rstrip("\\/")
         if not cleaned or cleaned.lower() in {
             "this",
@@ -2158,46 +2409,10 @@ class RuleCoordinator(BaseCoordinator):
         }:
             return fallback_ws
 
-        # Explicit drive path (e.g. D:\xyz or D:/projects/xyz)
         if re.match(r"^[A-Za-z]:[\\/]", cleaned):
             return cleaned
 
-        # Check relative to active workspace, D:\, and default_root
-        candidates = [
-            Path(fallback_ws) / cleaned,
-            Path("D:\\") / cleaned,
-            Path(self._default_root) / cleaned,
-        ]
-        for cand in candidates:
-            try:
-                if cand.is_dir():
-                    return str(cand)
-            except OSError:
-                continue
-
-        # Fast case-insensitive search up to 2 levels under D:\ for bare folder names
-        if "\\" not in cleaned and "/" not in cleaned and ":" not in cleaned:
-            target_low = cleaned.lower()
-            d_root = Path("D:\\")
-            try:
-                if d_root.is_dir():
-                    for child in d_root.iterdir():
-                        if not child.is_dir():
-                            continue
-                        if child.name.lower() == target_low:
-                            return str(child)
-                        if child.name.startswith(".") or child.name.lower() in {"$recycle.bin", "system volume information"}:
-                            continue
-                        try:
-                            for grand in child.iterdir():
-                                if grand.is_dir() and grand.name.lower() == target_low:
-                                    return str(grand)
-                        except OSError:
-                            continue
-            except OSError:
-                pass
-
-        return self._resolve_dir_arg(cleaned, fallback_ws)
+        return self._resolve_dir_arg(cleaned, fallback_ws, kind_hint="dir")
 
     def _dispatch_github_publish_slash(self, rest: str, event: AgentEvent, fallback_ws: str) -> AgentResponse:
         rem = rest.strip()
@@ -3087,6 +3302,13 @@ class RuleCoordinator(BaseCoordinator):
             return self._dispatch_and_track(
                 "gmail_list", event, {"intent": "gmail_list", "max_results": count}
             )
+        if sub in {"latest", "newest", "new"}:
+            count = 5
+            if rest.isdigit():
+                count = max(1, min(10, int(rest)))
+            return self._dispatch_and_track(
+                "gmail_latest", event, {"intent": "gmail_latest", "max_results": count}
+            )
         if sub in {"search", "find"}:
             return self._dispatch_and_track(
                 "gmail_search", event, {"intent": "gmail_search", "query": rest}
@@ -3108,16 +3330,30 @@ class RuleCoordinator(BaseCoordinator):
     def _match_gmail_nl(
         self, norm_text: str, original_text: str
     ) -> tuple[str, dict[str, Any]] | None:
-        """Match read-only Gmail natural-language requests without intercepting send/reply limits."""
+        """Match read-only Gmail natural-language requests without launching Proton Mail or hijacking send limits."""
         lower = norm_text.lower().strip()
         orig_lower = original_text.lower().strip()
 
-        # Preserve "in gmail, open compose" -> browser tab action & "send/reply email" -> out-of-limits
+        # Respect explicit requests to open a specific external mail client or browser compose
         if lower.startswith("in gmail") or orig_lower.startswith("in gmail"):
+            return None
+        if any(ext_app in orig_lower for ext_app in ("proton mail", "protonmail", "outlook", "thunderbird")):
             return None
         if any(
             w in orig_lower
-            for w in ("send email", "send an email", "reply to", "forward email", "delete email", "trash email", "modify email")
+            for w in (
+                "send email",
+                "send an email",
+                "send mail",
+                "send a mail",
+                "reply to",
+                "forward email",
+                "forward mail",
+                "delete email",
+                "delete mail",
+                "trash email",
+                "modify email",
+            )
         ):
             return None
 
@@ -3131,10 +3367,10 @@ class RuleCoordinator(BaseCoordinator):
             return ("gmail_status", {"intent": "gmail_status"})
 
         m_sum = re.match(
-            r"^(?:summarize|summarise|summary\s+of)\s+(?:my\s+|the\s+)?(?:recent\s+|latest\s+)?(?:e-?mails?|gmail|inbox|messages?)(?:\s+(?:from|about|for|matching)\s+(.+))?[?.!]*$",
+            r"^(?:summarize|summarise|summary\s+of)\s+(?:my\s+|the\s+)?(?:recent\s+|latest\s+|newest\s+)?(?:e-?mails?|mails?|gmail|inbox|messages?)(?:\s+(?:from|about|for|matching)\s+(.+))?[?.!]*$",
             lower,
         ) or re.match(
-            r"^(?:summarize|summarise)\s+(?:e-?mail|message)\s+(?:#?\s*)?([A-Za-z0-9_-]+)[?.!]*$",
+            r"^(?:summarize|summarise)\s+(?:e-?mail|mail|message)\s+(?:#?\s*)?([A-Za-z0-9_-]+)[?.!]*$",
             norm_text.strip(),
             flags=re.I,
         )
@@ -3142,40 +3378,82 @@ class RuleCoordinator(BaseCoordinator):
             target = (m_sum.group(1) or "").strip() if m_sum.lastindex else ""
             return ("gmail_summarize", {"intent": "gmail_summarize", "target": target})
 
-        m_search = re.match(
-            r"^(?:search|find)\s+(?:my\s+|in\s+)?(?:e-?mails?|gmail|inbox)\s*(?:for|about|from|with)?\s*(.+?)[?.!]*$",
-            norm_text.strip(),
-            flags=re.I,
-        ) or re.match(
-            r"^(?:find|search)\s+gmail\s+(.+?)[?.!]*$",
-            norm_text.strip(),
-            flags=re.I,
+        m_search = (
+            re.match(
+                r"^(?:search|find|check|show|read|get)\s+(?:my\s+|in\s+|for\s+)?(?:any\s+)?(?:recent\s+|latest\s+)?(?:e-?mails?|mails?|gmail|inbox)\s+(?:for|about|from|with|regarding)\s+(.+?)[?.!]*$",
+                norm_text.strip(),
+                flags=re.I,
+            )
+            or re.match(
+                r"^(?:search|find)\s+(?:my\s+|in\s+)?(?:e-?mails?|mails?|gmail|inbox)\s+(.+?)[?.!]*$",
+                norm_text.strip(),
+                flags=re.I,
+            )
+            or re.match(
+                r"^(?:any|do\s+i\s+have\s+any)\s+(?:new\s+|recent\s+)?(?:e-?mails?|mails?)\s+(?:from|about|for)\s+(.+?)[?.!]*$",
+                norm_text.strip(),
+                flags=re.I,
+            )
         )
         if m_search:
-            return ("gmail_search", {"intent": "gmail_search", "query": m_search.group(1).strip()})
+            q_val = m_search.group(1).strip()
+            if q_val:
+                return ("gmail_search", {"intent": "gmail_search", "query": q_val})
 
         m_read = re.match(
-            r"^(?:read|open|show)\s+(?:e-?mail|gmail\s+message|message)\s+(?:#?\s*)?([A-Za-z0-9_-]+)[?.!]*$",
+            r"^(?:read|open|show)\s+(?:e-?mail|mail|gmail\s+message|message)\s+(?:#?\s*)?(\d+|[A-Za-z0-9_-]{12,})[?.!]*$",
             norm_text.strip(),
             flags=re.I,
         )
         if m_read:
             return ("gmail_read", {"intent": "gmail_read", "message_id": m_read.group(1).strip()})
 
+        # Natural latest-mail queries ("check my latest mail", "read my latest email", "tell me my latest messages", "any new mail?")
+        if re.search(
+            r"\b(?:latest|newest|most\s+recent|last|new|unread)\s+(?:e-?mails?|mails?|gmail(?:\s+messages?)?|inbox\s+messages?|messages?)\b",
+            lower,
+        ) and not any(w in lower for w in ("discord", "whatsapp", "slack", "notification", "afk")):
+            return ("gmail_latest", {"intent": "gmail_latest", "max_results": 5})
+
+        if any(
+            k in lower
+            for k in (
+                "check my mail",
+                "check mail",
+                "read my mail",
+                "open my mail",
+                "show my mail",
+                "tell me my mail",
+                "what's in my inbox",
+                "whats in my inbox",
+                "check my inbox",
+                "check inbox",
+                "check my gmail",
+                "read my gmail",
+                "tell me my gmail",
+                "check my emails",
+                "read my emails",
+                "read recent emails",
+                "tell me my emails",
+            )
+        ):
+            return ("gmail_latest", {"intent": "gmail_latest", "max_results": 5})
+
         if any(
             k in lower
             for k in (
                 "list recent emails",
                 "list my emails",
+                "list my mails",
+                "list mails",
                 "show recent emails",
                 "show my emails",
-                "check my emails",
-                "check my gmail",
-                "check my inbox",
-                "read my emails",
-                "read recent emails",
+                "show my mails",
                 "recent emails",
+                "recent mails",
                 "latest emails",
+                "my mails",
+                "my emails",
             )
         ):
             return ("gmail_list", {"intent": "gmail_list", "max_results": 10})
@@ -3233,6 +3511,292 @@ class RuleCoordinator(BaseCoordinator):
             )
         ):
             return ("afk_qa", {"intent": "afk_qa", "query": original_text.strip(), "target_path": fallback_ws})
+
+        return None
+
+    def _handle_gdrive_slash(self, gd_arg: str, event: AgentEvent, fallback_ws: str) -> AgentResponse:
+        if not gd_arg or gd_arg.lower() in {"status", "info"}:
+            return self._dispatch_and_track("gdrive_status", event, {"intent": "gdrive_status"})
+
+        parts = gd_arg.split(None, 1)
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if sub in {"connect", "auth", "login"}:
+            return self._dispatch_and_track("gdrive_connect", event, {"intent": "gdrive_connect"})
+        if sub in {"test", "verify", "check"}:
+            return self._dispatch_and_track("gdrive_test", event, {"intent": "gdrive_test"})
+        if sub in {"disconnect", "logout", "unlink", "revoke"}:
+            return self._dispatch_and_track("gdrive_disconnect", event, {"intent": "gdrive_disconnect"})
+        if sub in {"ls", "list", "files", "recent"}:
+            return self._dispatch_and_track(
+                "gdrive_list", event, {"intent": "gdrive_list", "folder": rest.strip("\"'"), "query": ""}
+            )
+        if sub in {"search", "find"}:
+            return self._dispatch_and_track("gdrive_search", event, {"intent": "gdrive_search", "query": rest.strip("\"'")})
+        if sub in {"read", "open", "view", "cat"}:
+            return self._dispatch_and_track("gdrive_read", event, {"intent": "gdrive_read", "target": rest.strip("\"'")})
+        if sub in {"summarize", "summary", "tldr"}:
+            return self._dispatch_and_track(
+                "gdrive_summarize", event, {"intent": "gdrive_summarize", "target": rest.strip("\"'"), "target_path": fallback_ws}
+            )
+        if sub in {"download", "get", "export"}:
+            src, dst = self._split_arrow_pair(rest) if "->" in rest else (rest.strip("\"'"), "")
+            return self._dispatch_and_track("gdrive_download", event, {"intent": "gdrive_download", "target": src, "dest_dir": dst})
+        if sub in {"upload", "put"}:
+            src, dst_folder = self._split_arrow_pair(rest) if "->" in rest else (rest.strip("\"'"), "")
+            local_p = self._resolve_dir_arg(src, fallback_ws, kind_hint="file") if src else ""
+            return self._dispatch_and_track(
+                "gdrive_upload",
+                event,
+                {"intent": "gdrive_upload", "local_path": local_p, "parent": dst_folder, "raw_query": src},
+            )
+        if sub in {"mkdir", "newfolder"}:
+            folder_n, parent_f = self._split_arrow_pair(rest) if "->" in rest else (rest.strip("\"'"), "")
+            return self._dispatch_and_track("gdrive_mkdir", event, {"intent": "gdrive_mkdir", "name": folder_n, "parent": parent_f})
+        if sub in {"create", "new", "touch", "doc"}:
+            content = ""
+            m_c = re.search(r"--content\s+(?:\"([^\"]*)\"|'([^']*)'|(.+))$", rest, flags=re.I)
+            if m_c:
+                content = (m_c.group(1) or m_c.group(2) or m_c.group(3) or "").strip()
+                rest = rest[: m_c.start()].strip()
+            name_part, parent_f = self._split_arrow_pair(rest) if "->" in rest else (rest.strip("\"'"), "")
+            return self._dispatch_and_track(
+                "gdrive_create_file",
+                event,
+                {"intent": "gdrive_create_file", "name": name_part, "content": content, "parent": parent_f, "as_google_doc": sub == "doc"},
+            )
+        if sub in {"edit", "write", "update", "append"}:
+            tgt, body = self._split_arrow_pair(rest)
+            return self._dispatch_and_track(
+                "gdrive_edit_file",
+                event,
+                {"intent": "gdrive_edit_file", "target": tgt, "content": body, "append": sub == "append"},
+            )
+        if sub in {"rename", "mv-name"}:
+            tgt, new_n = self._split_arrow_pair(rest)
+            return self._dispatch_and_track("gdrive_rename", event, {"intent": "gdrive_rename", "target": tgt, "new_name": new_n})
+        if sub in {"move", "mv"}:
+            tgt, dst_f = self._split_arrow_pair(rest)
+            return self._dispatch_and_track("gdrive_move", event, {"intent": "gdrive_move", "target": tgt, "dest_folder": dst_f})
+        if sub in {"permissions", "perms", "access"}:
+            return self._dispatch_and_track("gdrive_permissions", event, {"intent": "gdrive_permissions", "target": rest.strip("\"'")})
+        if sub == "share":
+            toks = rest.split()
+            tgt = toks[0].strip("\"'") if toks else ""
+            email = ""
+            role = "reader"
+            anyone = False
+            for t in toks[1:]:
+                tl = t.lower()
+                if "@" in t:
+                    email = t.strip(",")
+                elif tl in {"viewer", "reader", "read", "editor", "writer", "write", "commenter"}:
+                    role = tl
+                elif tl in {"link", "anyone", "public"}:
+                    anyone = True
+            return self._dispatch_and_track(
+                "gdrive_share",
+                event,
+                {"intent": "gdrive_share", "target": tgt, "email": email, "role": role, "anyone_with_link": anyone or not email},
+            )
+        if sub in {"unshare", "revoke"}:
+            toks = rest.split(None, 1)
+            tgt = toks[0].strip("\"'") if toks else ""
+            who = toks[1].strip("\"'") if len(toks) > 1 else ""
+            return self._dispatch_and_track("gdrive_unshare", event, {"intent": "gdrive_unshare", "target": tgt, "email": who})
+        if sub in {"trash", "delete", "rm"}:
+            return self._dispatch_and_track("gdrive_trash", event, {"intent": "gdrive_trash", "target": rest.strip("\"'")})
+        if sub in {"web", "open-web"}:
+            return self._dispatch_and_track("gdrive_open_web", event, {"intent": "gdrive_open_web", "target": rest.strip("\"'")})
+
+        return self._dispatch_and_track("gdrive_search", event, {"intent": "gdrive_search", "query": gd_arg})
+
+    def _match_gdrive_nl(
+        self, norm_text: str, original_text: str, fallback_ws: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Match natural-language Google Drive commands without stealing local drive ('D drive') commands."""
+        lower = norm_text.lower().strip()
+        orig = original_text.strip()
+        orig_low = orig.lower()
+
+        if lower.startswith("in google drive") and any(w in lower for w in ("browser", "brave", "chrome", "edge", "tab")):
+            return None
+
+        if any(k in lower for k in ("disconnect google drive", "disconnect my google drive", "disconnect drive", "unlink google drive", "unlink drive")):
+            return ("gdrive_disconnect", {"intent": "gdrive_disconnect"})
+        if any(k in lower for k in ("connect google drive", "connect my google drive", "connect drive", "connect my drive", "link google drive", "authorize google drive")):
+            return ("gdrive_connect", {"intent": "gdrive_connect"})
+        if any(k in lower for k in ("test google drive", "test drive", "verify google drive", "google drive status", "is google drive connected")):
+            intent_n = "gdrive_test" if ("test" in lower or "verify" in lower) else "gdrive_status"
+            return (intent_n, {"intent": intent_n})
+
+        # Share with email or generate public link ("share notes.md on google drive with alice@gmail.com as editor")
+        m_share_email = re.search(
+            r"share\s+(?:file\s+|folder\s+)?[\"']?(.+?)[\"']?\s+(?:(?:on|in|from)\s+(?:google\s+drive|gdrive|my\s+drive)\s+)?with\s+([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})(?:\s+(?:as|with)\s+(viewer|reader|editor|writer|commenter))?(?:\s+(?:on|in)\s+(?:google\s+drive|gdrive|my\s+drive))?[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_share_email:
+            tgt = re.sub(r"\s+(?:on|in|from)\s+(?:google\s+drive|gdrive|my\s+drive)$", "", m_share_email.group(1), flags=re.I).strip()
+            return (
+                "gdrive_share",
+                {
+                    "intent": "gdrive_share",
+                    "target": tgt,
+                    "email": m_share_email.group(2).strip(),
+                    "role": (m_share_email.group(3) or "reader").lower(),
+                    "anyone_with_link": False,
+                },
+            )
+
+        # Require explicit Google Drive / gdrive / my drive mention for all other patterns
+        mentions_gdrive = bool(re.search(r"\b(?:google\s+drive|gdrive|my\s+drive)\b", orig_low))
+        if not mentions_gdrive:
+            return None
+
+        if re.search(r"\b(?:share|get\s+(?:a\s+)?share\s+link|make\s+public|share\s+link)\b", lower):
+            m_sh = re.search(r"(?:share|link\s+for)\s+[\"']?(.+?)[\"']?(?:\s+(?:on|in|from)\s+(?:google\s+drive|gdrive|my\s+drive))?[?.!]*$", orig, flags=re.I)
+            tgt = m_sh.group(1).strip() if m_sh else ""
+            role = "editor" if any(w in lower for w in ("editor", "edit access", "writer")) else "reader"
+            return ("gdrive_share", {"intent": "gdrive_share", "target": tgt, "email": "", "role": role, "anyone_with_link": True})
+
+        m_unsh = re.search(
+            r"(?:unshare|revoke\s+access|remove\s+access)\s+(?:for\s+)?(\S+)\s+(?:from|on)\s+[\"']?(.+?)[\"']?(?:\s+(?:on|in)\s+(?:google\s+drive|gdrive|my\s+drive))?[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_unsh:
+            return ("gdrive_unshare", {"intent": "gdrive_unshare", "target": m_unsh.group(2).strip(), "email": m_unsh.group(1).strip()})
+
+        m_perms = re.search(r"(?:who\s+has\s+access\s+to|check\s+permissions\s+(?:on|for)|permissions\s+for)\s+[\"']?(.+?)[\"']?(?:\s+(?:on|in)\s+(?:google\s+drive|gdrive|my\s+drive))?[?.!]*$", orig, flags=re.I)
+        if m_perms:
+            return ("gdrive_permissions", {"intent": "gdrive_permissions", "target": m_perms.group(1).strip()})
+
+        # Upload in ANY natural word order (also handles minor typos normalized in norm_text, e.g. "uplaod", "dot pptx"):
+        #   - "upload finalfinaldraft.pptx to google drive"
+        #   - "upload finalfinaldraft.pptx from fe seminar to google drive"
+        #   - "finalfinaldraft.pptx upload to google drive"
+        #   - "put/send/save/copy/push finalfinaldraft.pptx to/on google drive"
+        m_up = (
+            re.search(
+                r"^(?:upload|put|send|save|copy|push|back\s*up)\s+(?:file\s+|the\s+file\s+)?[\"']?(.+?)[\"']?\s+(?:to|into|in|on|onto)\s+(?:(?:folder\s+)[\"']?(.+?)[\"']?\s+(?:on|in)\s+)?(?:google\s+drive|gdrive|my\s+drive)[?.!]*$",
+                norm_text.strip(),
+                flags=re.I,
+            )
+            or re.search(
+                r"^[\"']?(.+?)[\"']?\s+(?:upload|put|send|save|push)\s+(?:to|into|in|on|onto)\s+(?:(?:folder\s+)[\"']?(.+?)[\"']?\s+(?:on|in)\s+)?(?:google\s+drive|gdrive|my\s+drive)[?.!]*$",
+                norm_text.strip(),
+                flags=re.I,
+            )
+        )
+        if m_up:
+            raw_src = re.sub(r"\s+", " ", m_up.group(1)).strip()
+            # Normalize "finalfinaldraft.pptx from fe seminar" -> "fe seminar/finalfinaldraft.pptx"
+            m_from = re.match(r"^[\"']?(.+?)[\"']?\s+(?:from|in|inside)\s+(?:the\s+|my\s+)?[\"']?(.+?)[\"']?(?:\s+folder|\s+directory)?$", raw_src, flags=re.I)
+            if m_from and not re.match(r"^[A-Za-z]:[\\/]", m_from.group(1).strip()):
+                raw_src = f"{m_from.group(2).strip()}/{m_from.group(1).strip()}"
+            # Only pass literal/special local paths directly; let GDriveAgent._propose_upload run global PC search once!
+            if re.match(r"^[A-Za-z]:", raw_src) or raw_src.startswith(("\\\\", "//", "\\??\\")):
+                local_p = self._resolve_dir_arg(raw_src, fallback_ws, kind_hint="file")
+            else:
+                cand_ws = Path(fallback_ws) / raw_src
+                cand_def = Path(self._default_root) / raw_src
+                local_p = str(cand_ws) if cand_ws.exists() else (str(cand_def) if cand_def.exists() else str(cand_ws))
+            return (
+                "gdrive_upload",
+                {
+                    "intent": "gdrive_upload",
+                    "local_path": local_p,
+                    "parent": (m_up.group(2) or "").strip(),
+                    "raw_query": raw_src,
+                },
+            )
+
+        m_dl = re.search(
+            r"^download\s+[\"']?(.+?)[\"']?\s+from\s+(?:google\s+drive|gdrive|my\s+drive)(?:\s+(?:to|into)\s+[\"']?(.+?)[\"']?)?[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_dl:
+            return ("gdrive_download", {"intent": "gdrive_download", "target": m_dl.group(1).strip(), "dest_dir": (m_dl.group(2) or "").strip()})
+
+        m_mkdir = re.search(
+            r"(?:create|make|new)\s+(?:a\s+)?(?:folder|directory)\s+(?:named\s+|called\s+)?[\"']?(.+?)[\"']?\s+(?:in|on|inside)\s+(?:google\s+drive|gdrive|my\s+drive)[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_mkdir:
+            return ("gdrive_mkdir", {"intent": "gdrive_mkdir", "name": m_mkdir.group(1).strip(), "parent": ""})
+
+        m_cf = re.search(
+            r"(?:create|make|new)\s+(?:a\s+)?(?:(google\s+doc|doc)|file)\s+(?:(?:named|called|name)\s+)?[\"']?(.+?)[\"']?(?:\s+(?:with\s+content|saying)\s+[\"'](.+?)[\"'])?\s+(?:in|on|inside)\s+(?:google\s+drive|gdrive|my\s+drive)[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_cf:
+            return (
+                "gdrive_create_file",
+                {
+                    "intent": "gdrive_create_file",
+                    "name": m_cf.group(2).strip(),
+                    "content": (m_cf.group(3) or "").strip(),
+                    "parent": "",
+                    "as_google_doc": bool(m_cf.group(1)),
+                },
+            )
+
+        m_edit = re.search(
+            r"(?:edit|update|append(?:\s+to)?|write\s+to)\s+[\"']?(.+?)[\"']?\s+(?:in|on)\s+(?:google\s+drive|gdrive|my\s+drive)\s+(?:with|to|saying)\s+[\"']?(.+?)[\"']?[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_edit:
+            return (
+                "gdrive_edit_file",
+                {
+                    "intent": "gdrive_edit_file",
+                    "target": m_edit.group(1).strip(),
+                    "content": m_edit.group(2).strip(),
+                    "append": "append" in lower,
+                },
+            )
+
+        m_ren = re.search(
+            r"rename\s+[\"']?(.+?)[\"']?\s+(?:in|on)\s+(?:google\s+drive|gdrive|my\s+drive)\s+to\s+[\"']?(.+?)[\"']?[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_ren:
+            return ("gdrive_rename", {"intent": "gdrive_rename", "target": m_ren.group(1).strip(), "new_name": m_ren.group(2).strip()})
+
+        m_tr = re.search(
+            r"(?:delete|trash|remove)\s+[\"']?(.+?)[\"']?\s+(?:from|in|on)\s+(?:google\s+drive|gdrive|my\s+drive)[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_tr:
+            return ("gdrive_trash", {"intent": "gdrive_trash", "target": m_tr.group(1).strip()})
+
+        m_sum = re.search(
+            r"(?:summarize|summarise|read|open)\s+[\"']?(.+?)[\"']?\s+(?:from|in|on)\s+(?:google\s+drive|gdrive|my\s+drive)[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_sum:
+            intent_n = "gdrive_summarize" if "summar" in lower else "gdrive_read"
+            return (intent_n, {"intent": intent_n, "target": m_sum.group(1).strip()})
+
+        m_src = re.search(
+            r"(?:search|find)\s+(?:my\s+|in\s+)?(?:google\s+drive|gdrive|my\s+drive)\s+(?:for\s+)?(.+?)[?.!]*$",
+            orig,
+            flags=re.I,
+        )
+        if m_src:
+            return ("gdrive_search", {"intent": "gdrive_search", "query": m_src.group(1).strip()})
+
+        if any(w in lower for w in ("list", "show", "check", "open", "files", "folders", "what's in", "whats in")):
+            return ("gdrive_list", {"intent": "gdrive_list", "query": "", "folder": ""})
 
         return None
 
@@ -3695,7 +4259,8 @@ class RuleCoordinator(BaseCoordinator):
             "`/fs zip <src> -> <dst.zip>`, `/fs unzip <archive>`, `/fs backup <path>`, `/fs undo`, `/fs policy`\n"
             "- GitHub: `/gh status`, `/gh repos`, `/gh search <query>`, `/gh files <owner/repo>`, "
             "`/gh issues [owner/repo]`, `/gh prs [owner/repo]`, `/gh publish <folder_path>`, `/gh push`, `/gh pull`\n"
-            "- Gmail: `/gmail status`, `/gmail connect`, `/gmail list`, `/gmail search <query>`, `/gmail summarize`\n"
+            "- Gmail (CONNECTED — ALWAYS use these for any mail/email/inbox/latest messages request; NEVER open Proton Mail unless explicitly asked!): `/gmail latest`, `/gmail list`, `/gmail read <num>`, `/gmail search <query>`, `/gmail summarize`, `/gmail status`, `/gmail connect`\n"
+            "- Google Drive (Read, Edit, Upload, Organize & Share): `/drive status`, `/drive connect`, `/drive test`, `/drive ls [folder]`, `/drive search <q>`, `/drive read <file>`, `/drive summarize <file>`, `/drive download <file>`, `/drive upload <local_path>`, `/drive mkdir <name>`, `/drive create <name> --content \"...\"`, `/drive edit <file> -> <text>`, `/drive rename <file> -> <new>`, `/drive share <file> <email|link> [viewer|editor]`\n"
             "- Workspace, Git & Multi-Agent Debug: `/debug [question]`, `/tree [path]`, `/git [path]`, `/scaffold <name> --template <python|ml|web>`, `/use <path>`, `/status`, `/logs`\n"
             "- Model Switching & Visual RAG: `/switch local`, `/switch cloud`, `/switch auto`, `/compare <prompt>`, `/kb list`, `/kb search <query>`, `/kb save [note]`\n"
             "- Visual RAG Research (YouTube, webpages, active screen): `/research <exact user request>` — USE THIS whenever the user asks in ANY phrasing to summarize, take notes on, create flashcards/quiz from, extract takeaways from, or research a YouTube video, lecture, currently playing video, open webpage/article/tab, or what is on their screen; preserve their exact request wording after `/research `!\n"
@@ -3725,6 +4290,8 @@ class RuleCoordinator(BaseCoordinator):
                 "/gh",
                 "/github",
                 "/gmail",
+                "/drive",
+                "/gdrive",
                 "/tree",
                 "/git",
                 "/scaffold",
@@ -4211,6 +4778,26 @@ class RuleCoordinator(BaseCoordinator):
         )
 
     def _dispatch(self, intent: str, event: AgentEvent, context: dict[str, Any]) -> AgentResponse:
+        if intent == "ambiguous_path":
+            query = str(context.get("query") or "")
+            candidates = list(context.get("candidates") or [])
+            app_name = context.get("app_name")
+            app_suffix = f" {app_name}" if app_name else ""
+            lines = [f"Found **{len(candidates)}** matches for `{query}` across your PC — pick which one to open:"]
+            chips: list[str] = []
+            for idx, hit in enumerate(candidates[:6], start=1):
+                cpath = str(getattr(hit, "path", hit))
+                lines.append(f"{idx}. `{cpath}`")
+                if len(chips) < 4:
+                    chips.append(f'/open "{cpath}"{app_suffix}')
+            return AgentResponse(
+                message="\n".join(lines),
+                agent_id="coordinator",
+                trace=[f"PCFileSearch: Ambiguous global path '{query}' ({len(candidates)} matches)"],
+                ok=False,
+                metadata={"quick_chips": chips} if chips else {},
+            )
+
         agent = self._registry.resolve_intent(intent)
         if not agent:
             return AgentResponse(
@@ -4679,9 +5266,51 @@ class RuleCoordinator(BaseCoordinator):
         """Extract a Windows drive path, probing disk prefixes so unquoted paths with spaces work."""
         return probe_unquoted_windows_path(text)
 
-    def _resolve_dir_arg(self, raw_arg: str, fallback_ws: str) -> str:
+    def _resolve_existing_path_global(
+        self,
+        raw_arg: str,
+        fallback_ws: str,
+        *,
+        kind_hint: str | None = None,
+    ) -> Any:
+        """Globally resolve an existing file/folder across all authorized PC roots without hardcoding."""
+        pc_search = self._get_pc_search()
+        if pc_search is None or not hasattr(pc_search, "resolve_best"):
+            return None
+        return pc_search.resolve_best(
+            raw_arg,
+            fallback_ws=fallback_ws,
+            default_root=self._default_root,
+            kind_hint=kind_hint,
+            policy=self._get_policy(),
+        )
+
+    def _resolve_dir_arg(
+        self,
+        raw_arg: str,
+        fallback_ws: str,
+        *,
+        kind_hint: str | None = None,
+    ) -> str:
         probed = self._find_path(raw_arg)
         if probed:
+            try:
+                if Path(probed).exists():
+                    return probed
+            except OSError:
+                return probed
+            # If the full unquoted argument is an explicit drive path with spaces & a typo (e.g. "D:\fe semnar"),
+            # probe_unquoted_windows_path truncates at the first space ("D:\fe"); recover using the full string!
+            full_unq = raw_arg.strip().strip("\"'")
+            typo_target = (
+                full_unq
+                if (re.match(r"^[A-Za-z]:[\\/]", full_unq) and " --" not in full_unq)
+                else probed
+            )
+            if ".." not in Path(typo_target).parts:
+                g_exp = self._resolve_existing_path_global(typo_target, fallback_ws, kind_hint=kind_hint)
+                if g_exp is not None and g_exp.status in {"exact", "unique"} and g_exp.path:
+                    return g_exp.path
             return probed
         unq = raw_arg.strip().strip("\"'")
         if not unq:
@@ -4689,12 +5318,37 @@ class RuleCoordinator(BaseCoordinator):
         # Preserve raw Windows device/UNC/drive-relative syntax so PolicyEngine denies unsafe vectors
         if unq.startswith(("\\\\", "//", "\\??\\")) or re.match(r"^[A-Za-z]:", unq):
             return unq
+        if ".." in Path(unq).parts:
+            return str(Path(fallback_ws) / unq)
+
+        # Special Windows user folders & drives ("Desktop", "Downloads/a.pdf", "D drive", "OneDrive")
+        try:
+            from agents.pc_search import resolve_special_user_location
+
+            spec = resolve_special_user_location(unq)
+            if spec:
+                return spec
+        except Exception:
+            pass
+
         cand_active = Path(fallback_ws) / unq
-        if cand_active.exists() or ".." in Path(unq).parts:
-            return str(cand_active)
+        try:
+            if cand_active.exists():
+                return str(cand_active)
+        except OSError:
+            pass
         cand_default = Path(self._default_root) / unq
-        if cand_default.exists():
-            return str(cand_default)
+        try:
+            if cand_default.exists():
+                return str(cand_default)
+        except OSError:
+            pass
+
+        # Global PC search fallback across all authorized drives & personal folders
+        g_res = self._resolve_existing_path_global(unq, fallback_ws, kind_hint=kind_hint)
+        if g_res is not None and g_res.status in {"exact", "unique"} and g_res.path:
+            return g_res.path
+
         return str(cand_active)
 
     def _is_known_or_blocked_app(self, app_query: str) -> bool:
@@ -4805,13 +5459,27 @@ class RuleCoordinator(BaseCoordinator):
             tok = rest.split()[0]
             return self._file_or_folder_intent(tok, None)
 
-        # 5. Explicit Windows drive path (with unquoted-space prefix probing)
+        # 5. Explicit Windows drive path (with unquoted-space prefix probing + typo-tolerant recovery for authorized paths)
         if re.search(r"[A-Za-z]:[\\/]", rest):
             probed = self._find_path(rest)
             if probed:
                 pos = rest.find(probed)
                 trailing = rest[pos + len(probed) :].strip()
                 trailing_app = re.sub(r"^(?:in|with)\s+", "", trailing, flags=re.I).strip().strip("\"'") or None
+                try:
+                    probed_exists = Path(probed).exists()
+                except OSError:
+                    probed_exists = False
+                if not probed_exists and ".." not in Path(probed).parts:
+                    g_exp = self._resolve_existing_path_global(probed, fallback_ws)
+                    if g_exp is not None:
+                        if g_exp.status == "ambiguous" and g_exp.candidates:
+                            return (
+                                "ambiguous_path",
+                                {"query": probed, "candidates": g_exp.candidates, "app_name": trailing_app},
+                            )
+                        if g_exp.status in {"exact", "unique"} and g_exp.path:
+                            return self._file_or_folder_intent(g_exp.path, trailing_app)
                 return self._file_or_folder_intent(probed, trailing_app)
 
         # 6. Exact existing relative file/folder (checked BEFORE "in" split so names like "v1.0 in progress.md" work)
@@ -4830,11 +5498,28 @@ class RuleCoordinator(BaseCoordinator):
             except OSError:
                 pass
 
-        # 7. Explicit "<relative target> in/with <app>"
-        m_rel_in = re.match(r"^(.+?)\s+(?:in|with)\s+([A-Za-z0-9_.+\- ]+)$", rest, flags=re.I)
+        # 7. Explicit "<relative target> in/with <app_or_drive>"
+        m_rel_in = re.match(r"^(.+?)\s+(?:in|with|on)\s+([A-Za-z0-9_.+\- ]+)$", rest, flags=re.I)
         if m_rel_in:
             left_rel = m_rel_in.group(1).strip().strip("\"'")
             right_app = m_rel_in.group(2).strip().strip("\"'")
+            # 7a. Handle "open <folder/file> in d drive" / "on d drive" (typo-tolerant)
+            m_drv_right = re.match(r"^(?:(?:my|the)\s+)?(?:([A-Za-z])\s+drive|drive\s+([A-Za-z]))$", right_app, flags=re.I)
+            if m_drv_right:
+                drv_l = (m_drv_right.group(1) or m_drv_right.group(2) or "").upper()
+                drv_root = f"{drv_l}:\\"
+                pc_s = self._get_pc_search()
+                if pc_s is not None and hasattr(pc_s, "resolve_best"):
+                    g_drv = pc_s.resolve_best(left_rel, fallback_ws=drv_root, extra_roots=[drv_root], policy=self._get_policy())
+                    if g_drv.status == "ambiguous" and g_drv.candidates:
+                        return ("ambiguous_path", {"query": left_rel, "candidates": g_drv.candidates, "app_name": None})
+                    if g_drv.status in {"exact", "unique"} and g_drv.path:
+                        return self._file_or_folder_intent(g_drv.path, "explorer" if Path(g_drv.path).is_dir() else None)
+                from agents.pc_search import strip_pc_search_container_words
+
+                clean_left, _kh = strip_pc_search_container_words(left_rel)
+                return self._file_or_folder_intent(str(Path(drv_root) / (clean_left or left_rel)), "explorer")
+
             cand_p = Path(self._resolve_dir_arg(left_rel, fallback_ws))
             try:
                 cand_exists = cand_p.exists()
@@ -4854,6 +5539,21 @@ class RuleCoordinator(BaseCoordinator):
                 )
                 if parsed_open is not None:
                     return ("universal_action", {"intent": "universal_action", "action": parsed_open})
+            # 7b. Global BFS PC search when opening a named folder/file in an app (e.g. "open dl practical folder in vscode")
+            if (
+                not cand_exists
+                and self._is_known_or_blocked_app(right_app)
+                and ".." not in Path(left_rel).parts
+            ):
+                g_res = self._resolve_existing_path_global(left_rel, fallback_ws)
+                if g_res is not None:
+                    if g_res.status == "ambiguous" and g_res.candidates:
+                        return (
+                            "ambiguous_path",
+                            {"query": left_rel, "candidates": g_res.candidates, "app_name": right_app},
+                        )
+                    if g_res.status in {"exact", "unique"} and g_res.path:
+                        return self._file_or_folder_intent(g_res.path, right_app)
             if (
                 cand_exists
                 or self._is_known_or_blocked_app(right_app)
@@ -4863,7 +5563,7 @@ class RuleCoordinator(BaseCoordinator):
             ):
                 return self._file_or_folder_intent(str(cand_p), right_app)
 
-        # 8. "<relative target> <app>" without "in" (e.g. `/open sidekick cursor`, `/open plan.md notepad`)
+        # 8. "<relative target> <app>" without "in" (e.g. `/open sidekick cursor`, `/open plan.md notepad`, `/open dl practical vscode`)
         words = rest.split()
         if len(words) >= 2:
             for app_word_count in (2, 1):
@@ -4878,7 +5578,19 @@ class RuleCoordinator(BaseCoordinator):
                     left_exists = cand_left_path.exists()
                 except OSError:
                     left_exists = False
-                if left_exists or "/" in left_cand or "\\" in left_cand or Path(left_cand).suffix:
+                if left_exists:
+                    return self._file_or_folder_intent(str(cand_left_path), app_cand)
+                if ".." not in Path(left_cand).parts:
+                    g_left = self._resolve_existing_path_global(left_cand, fallback_ws)
+                    if g_left is not None:
+                        if g_left.status == "ambiguous" and g_left.candidates:
+                            return (
+                                "ambiguous_path",
+                                {"query": left_cand, "candidates": g_left.candidates, "app_name": app_cand},
+                            )
+                        if g_left.status in {"exact", "unique"} and g_left.path:
+                            return self._file_or_folder_intent(g_left.path, app_cand)
+                if "/" in left_cand or "\\" in left_cand or Path(left_cand).suffix:
                     return self._file_or_folder_intent(str(cand_left_path), app_cand)
 
         # 9. Standalone application (or blocked admin binary)
@@ -4888,8 +5600,18 @@ class RuleCoordinator(BaseCoordinator):
                 {"intent": "app_launch", "app_name": unquoted_all, "target_path": unquoted_all},
             )
 
-        # 10. Fallback: path-like strings go to file/folder validation; plain names go to app_launch
+        # 10. Global PC lookup for bare filenames/subpaths (e.g. "open finalfinaldraft.pptx" or "open fe seminar/finaldraft.pptx")
         if "/" in unquoted_all or "\\" in unquoted_all or ".." in unquoted_all or Path(unquoted_all).suffix:
+            if ".." not in Path(unquoted_all).parts:
+                g_res = self._resolve_existing_path_global(unquoted_all, fallback_ws)
+                if g_res is not None:
+                    if g_res.status == "ambiguous" and g_res.candidates:
+                        return (
+                            "ambiguous_path",
+                            {"query": unquoted_all, "candidates": g_res.candidates, "app_name": None},
+                        )
+                    if g_res.status in {"exact", "unique"} and g_res.path:
+                        return self._file_or_folder_intent(g_res.path, None)
             return self._file_or_folder_intent(str(Path(fallback_ws) / unquoted_all), None)
 
         return (
@@ -4899,7 +5621,7 @@ class RuleCoordinator(BaseCoordinator):
 
     def _detect_app(self, text: str) -> str | None:
         m_phrase = re.search(
-            r"\b(?:open|launch)(?:ed)?\s+(?:it\s+)?(?:in|with)\s+([A-Za-z0-9_.+\- ]+?)(?:$|[,.]|(?:\s+and\b))",
+            r"\b(?:open|launch)(?:ed)?\s+(?:it\s+)?(?:in|with)\s+([A-Za-z0-9_.+\- ]+?)(?:$|[,.]|(?:\s+(?:and|in|on|at|inside|under)\b))",
             text,
             flags=re.I,
         )
@@ -5011,20 +5733,21 @@ class RuleCoordinator(BaseCoordinator):
             text, fallback_ws=fallback or self._default_root
         )
         m = re.search(
-            r"(?:scaffold|create|make|build|set\s+up|new|init)\s+(?:(?:a|an)\s+)?(?:new\s+)?(?:(?:python|ml|web)\s+)?(?:project|app|workspace|folder)?\s*(?:named\s+|called\s+)?([A-Za-z0-9_.-]+)",
+            r"(?:scaffold|create|make|build|set\s+up|new|init)\s+(?:(?:a|an)\s+)?(?:new\s+)?(?:(?:python|ml|web)\s+)?(?:project|app|workspace|folder)?\s*(?:(?:named|called|name)\s+)?([A-Za-z0-9_.-]+)",
             cleaned_text,
             flags=re.I,
         )
         candidate_name = m.group(1) if m else ""
-        if candidate_name.lower() in {"in", "on", "at", "into", "python", "ml", "web", "project", "app", "folder"}:
+        if candidate_name.lower() in {"in", "on", "at", "into", "python", "ml", "web", "project", "app", "folder", "name", "named", "called"}:
             candidate_name = ""
 
+        base_fallback = self._writable_fallback(fallback or self._default_root)
         if explicit and candidate_name and candidate_name.lower() not in explicit.lower():
             return str(Path(explicit) / candidate_name), template, open_in
         if explicit:
             return explicit, template, open_in
         if candidate_name:
-            return str(Path(fallback or self._default_root) / candidate_name), template, open_in
+            return str(Path(base_fallback) / candidate_name), template, open_in
         return "", template, open_in
 
     def _parse_nl_mkdir(self, text: str, fallback: str | None) -> tuple[str, str | None]:
@@ -5033,15 +5756,18 @@ class RuleCoordinator(BaseCoordinator):
             text, fallback_ws=fallback or self._default_root
         )
         m = re.search(
-            r"(?:create|make|new)\s+(?:(?:a|an)\s+)?(?:new\s+)?(?:folder|directory)\s+(?:named\s+|called\s+)?([A-Za-z0-9_.\-]+)",
+            r"(?:create|make|new)\s+(?:(?:a|an)\s+)?(?:new\s+)?(?:folder|directory)\s+(?:(?:named|called|name)\s+)?([A-Za-z0-9_.\-]+)",
             cleaned_text,
             flags=re.I,
         )
-        if explicit and m and m.group(1).lower() not in explicit.lower():
-            return str(Path(explicit) / m.group(1)), open_in
+        folder_name = m.group(1) if m else ""
+        if folder_name.lower() in {"in", "on", "at", "into", "name", "named", "called"}:
+            folder_name = ""
+        if explicit and folder_name and folder_name.lower() not in explicit.lower():
+            return str(Path(explicit) / folder_name), open_in
         if explicit:
             return explicit, open_in
-        if m:
-            base = Path(fallback or self._default_root)
-            return str(base / m.group(1)), open_in
+        if folder_name:
+            base = Path(self._writable_fallback(fallback or self._default_root))
+            return str(base / folder_name), open_in
         return "", open_in

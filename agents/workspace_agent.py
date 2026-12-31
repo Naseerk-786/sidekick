@@ -20,7 +20,8 @@ from agents.app_actions import (
     strip_tab_fillers,
 )
 from agents.app_discovery import AppCatalog, AppEntry
-from agents.pc_search import PCFileSearch
+from agents.pc_search import PCFileSearch, strip_pc_search_container_words
+from core.subprocess_utils import hidden_subprocess_kwargs
 from core.contracts import (
     ActionProposal,
     AgentEvent,
@@ -342,31 +343,59 @@ class WorkspaceAgent(BaseAgent):
             except OSError as exc:
                 return False, f"Failed to launch {entry.display_name}: {exc}"
 
-        cmd = [entry.path]
+        exe_path = entry.path
+        # Prefer direct Code.exe over code.cmd shim so opening VS Code NEVER flashes a console window!
+        if entry.app_id == "vscode" or Path(exe_path).name.lower() in {"code.cmd", "code"}:
+            for direct_vscode in (
+                str(Path(exe_path).resolve().parent.parent / "Code.exe"),
+                os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),
+                os.path.expandvars(r"%ProgramFiles%\Microsoft VS Code\Code.exe"),
+            ):
+                if direct_vscode and Path(direct_vscode).is_file():
+                    exe_path = direct_vscode
+                    break
+
+        cmd = [exe_path]
         extra_kwargs: dict[str, Any] = {}
         if folder_path is not None:
             p_obj = Path(folder_path)
             is_dir = p_obj.is_dir()
-            exe_lower = Path(entry.path).name.lower()
+            exe_lower = Path(exe_path).name.lower()
             if entry.app_id == "terminal" or exe_lower == "wt.exe":
                 dir_target = folder_path if is_dir else str(p_obj.parent)
-                cmd = [entry.path, "-d", dir_target]
+                cmd = [exe_path, "-d", dir_target]
             elif entry.app_id in {"cmd", "powershell"} and is_dir:
-                cmd = [entry.path]
+                cmd = [exe_path]
                 extra_kwargs["cwd"] = folder_path
             else:
-                cmd = [entry.path, folder_path]
+                cmd = [exe_path, folder_path]
 
-        creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
+        is_explicit_console = entry.app_id in {"cmd", "powershell", "terminal"} or Path(exe_path).name.lower() in {
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "wt.exe",
+        }
+        if is_explicit_console:
+            creation_flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+            spawn_extra = {"creationflags": creation_flags}
+        elif Path(exe_path).suffix.lower() in {".cmd", ".bat"}:
+            # Hide transient console shims like VS Code's `code.cmd` so no black Terminal pops up!
+            spawn_extra = hidden_subprocess_kwargs(new_process_group=True)
+        else:
+            spawn_extra = {
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            }
         try:
             subprocess.Popen(
                 cmd,
                 shell=False,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=creation_flags,
+                **spawn_extra,
                 **extra_kwargs,
             )
             if folder_path is not None:
@@ -592,6 +621,29 @@ class WorkspaceAgent(BaseAgent):
                 ok=False,
             )
 
+        clean_pc_query, pc_kind_hint = strip_pc_search_container_words(app_name)
+
+        # If the user explicitly asked for a folder/directory/project (e.g. "open dl practical folder"),
+        # search authorized PC roots FIRST so folders are opened directly instead of failing app matching!
+        if pc_kind_hint == "dir":
+            extra_roots = [active_workspace] if active_workspace else None
+            raw_dir_hits = self._pc_search.search(
+                clean_pc_query,
+                extra_roots=extra_roots,
+                limit=10,
+                min_score=0.55,
+                kind_preference="dir",
+            )
+            dir_hits = [h for h in self._filter_policy_hits(raw_dir_hits) if h.kind == "dir"]
+            if dir_hits and dir_hits[0].score >= 0.72:
+                top_dir = dir_hits[0]
+                resp = self.open_existing(top_dir.path, app_name="explorer")
+                resp.trace = [
+                    f"PCFileSearch: Matched folder '{app_name}' -> {top_dir.name} ({int(top_dir.score * 100)}%)",
+                    *resp.trace,
+                ]
+                return resp
+
         clean_app_query = strip_app_wrappers(app_name) or app_name
         entry, score, suggestions = self._catalog.resolve_with_score(app_name)
         if entry is None and clean_app_query.lower() != app_name.strip().lower():
@@ -638,19 +690,45 @@ class WorkspaceAgent(BaseAgent):
         # Fallback 2: High-confidence PC-wide safe document/folder similarity match across search_roots.
         # Never implicitly open executables, scripts, or shortcuts via extensionless stem fallback.
         extra_roots = [active_workspace] if active_workspace else None
-        raw_pc_hits = self._pc_search.search(app_name, extra_roots=extra_roots, limit=10, min_score=0.55)
+        raw_pc_hits = self._pc_search.search(
+            clean_pc_query or app_name,
+            extra_roots=extra_roots,
+            limit=10,
+            min_score=0.55,
+            kind_preference=pc_kind_hint,
+        )
         pc_hits = self._filter_policy_hits(raw_pc_hits)[:5]
         safe_auto_hits = [
             h
             for h in pc_hits
             if h.kind == "dir" or Path(h.path).suffix.lower() in PolicyEngine.SAFE_FILE_EXTENSIONS
         ]
-        if safe_auto_hits and safe_auto_hits[0].score >= 0.82:
+        auto_threshold = 0.72 if pc_kind_hint is not None else 0.74
+        if safe_auto_hits and safe_auto_hits[0].score >= auto_threshold:
             top = safe_auto_hits[0]
+            exact_ties = [h for h in safe_auto_hits if h.score >= 0.94 and (top.score - h.score) <= 0.02]
+            close_ties = [h for h in safe_auto_hits if (top.score - h.score) < 0.05]
+            if len(exact_ties) > 1 or (top.score < 0.90 and len(close_ties) > 1):
+                shown_ties = exact_ties if len(exact_ties) > 1 else close_ties
+                lines = [f"Found **{len(shown_ties)}** similar matches for `{app_name}` across your PC — pick which one to open:"]
+                chips: list[str] = []
+                for idx, hit in enumerate(shown_ties[:6], start=1):
+                    lines.append(f"{idx}. `{hit.path}` *({int(hit.score * 100)}%)*")
+                    if len(chips) < 4:
+                        chips.append(f'/open "{hit.path}"')
+                return AgentResponse(
+                    message="\n".join(lines),
+                    agent_id=self.manifest.agent_id,
+                    trace=[f"PCFileSearch: Ambiguous similarity match for '{app_name}' ({len(shown_ties)} hits)"],
+                    ok=False,
+                    metadata={"quick_chips": chips},
+                )
             if top.kind == "file":
                 resp = self.open_file(top.path)
             else:
                 resp = self.open_existing(top.path, app_name="explorer")
+            if top.score < 0.99 and resp.ok:
+                resp.message = f"{resp.message} *(matched `{top.name}` · {int(top.score * 100)}% similarity)*"
             resp.trace = [f"PCFileSearch: Matched '{app_name}' -> {top.name} ({int(top.score * 100)}%)", *resp.trace]
             return resp
 
@@ -1195,12 +1273,12 @@ class WorkspaceAgent(BaseAgent):
             except OSError:
                 continue
 
-        # Preserve path-like strings (sub/file.txt, ../escape, file.bat) for PolicyEngine validation
-        if "/" in cleaned or "\\" in cleaned or ".." in cleaned or Path(cleaned).suffix:
+        # Preserve traversal paths (../escape) for PolicyEngine validation
+        if ".." in Path(cleaned).parts:
             base = active_workspace or self._default_root
             return str(Path(base) / cleaned)
 
-        # 4. Safe PC-wide similarity search across configured search_roots
+        # 4. Safe PC-wide similarity & exact filename/subpath search across ALL authorized roots
         extra_roots = [active_workspace] if active_workspace else None
         raw_hits = self._pc_search.search(cleaned, extra_roots=extra_roots, limit=10, min_score=0.60)
         safe_hits = [
@@ -1211,6 +1289,11 @@ class WorkspaceAgent(BaseAgent):
         ]
         if safe_hits and safe_hits[0].score >= 0.72:
             return safe_hits[0].path
+
+        # Fallback to workspace-relative path for path-like strings so PolicyEngine/caller reports cleanly
+        if "/" in cleaned or "\\" in cleaned or Path(cleaned).suffix:
+            base = active_workspace or self._default_root
+            return str(Path(base) / cleaned)
         return None
 
     def _execute_desktop_app_action(
@@ -2082,6 +2165,24 @@ class WorkspaceAgent(BaseAgent):
         open_in: str | None,
     ) -> AgentResponse:
         content = str(proposal.payload.get("content") or "")
+        if not content and target.suffix.lower() == ".ipynb":
+            # Seed a valid minimal Jupyter notebook JSON so VS Code / Jupyter opens it cleanly
+            content = (
+                '{\n'
+                ' "cells": [\n'
+                '  {\n'
+                '   "cell_type": "code",\n'
+                '   "execution_count": null,\n'
+                '   "metadata": {},\n'
+                '   "outputs": [],\n'
+                '   "source": []\n'
+                '  }\n'
+                ' ],\n'
+                ' "metadata": {},\n'
+                ' "nbformat": 4,\n'
+                ' "nbformat_minor": 5\n'
+                '}\n'
+            )
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():

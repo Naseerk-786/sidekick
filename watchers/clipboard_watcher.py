@@ -29,12 +29,14 @@ class ClipboardSnipWatcher(BaseTrigger):
         snip_dir: str | Path = "data/visual_kb/snips",
         poll_interval_sec: float = 1.5,
         max_saved_snips: int = 50,
+        auto_poll: bool = False,
         grab_fn: Callable[[], Any] | None = None,
     ) -> None:
         self._event_bus = event_bus
         self._snip_dir = Path(snip_dir)
         self._poll_interval_sec = max(0.4, poll_interval_sec)
         self._max_saved_snips = max(5, max_saved_snips)
+        self._auto_poll = bool(auto_poll)
         self._grab_fn = grab_fn
 
         self._lock = threading.RLock()
@@ -135,7 +137,9 @@ class ClipboardSnipWatcher(BaseTrigger):
         return info
 
     def start(self) -> None:
-        """Start background clipboard image polling cleanly."""
+        """Start background clipboard polling ONLY when explicitly opted in via auto_poll=True."""
+        if not self._auto_poll:
+            return
         with self._lock:
             if self._running:
                 return

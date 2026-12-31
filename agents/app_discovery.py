@@ -206,8 +206,197 @@ def _char_trigrams(text: str) -> set[str]:
     return {padded[i : i + 3] for i in range(len(padded) - 2)}
 
 
+def _damerau_levenshtein_bounded(a: str, b: str, max_dist: int = 2) -> int:
+    """Fast bounded Damerau-Levenshtein distance (counts swaps like 'floder'<->'folder' as 1 edit)."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    # Standard DP over short token/filename strings (bounded by length check above)
+    prev2 = list(range(lb + 1))
+    prev1 = list(range(lb + 1))
+    for i in range(1, la + 1):
+        curr = [i] + [0] * lb
+        row_min = i
+        ai = a[i - 1]
+        for j in range(1, lb + 1):
+            cost = 0 if ai == b[j - 1] else 1
+            val = min(
+                prev1[j] + 1,      # deletion
+                curr[j - 1] + 1,   # insertion
+                prev1[j - 1] + cost,  # substitution
+            )
+            if i > 1 and j > 1 and ai == b[j - 2] and a[i - 2] == b[j - 1]:
+                val = min(val, prev2[j - 2] + 1)  # adjacent transposition
+            curr[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return max_dist + 1
+        prev2, prev1 = prev1, curr
+    return prev1[lb]
+
+
+def _token_fuzzy_score(qt: str, tt: str) -> float:
+    """Score a single query token against a single target token with minor-typo tolerance."""
+    if qt == tt:
+        return 1.0
+    if len(qt) >= 3 and tt.startswith(qt):
+        return round(0.84 + 0.12 * (len(qt) / len(tt)), 4)
+    if len(qt) >= 4 and len(tt) >= 4:
+        dist = _damerau_levenshtein_bounded(qt, tt, max_dist=2)
+        if dist == 1:
+            return 0.91
+        if dist == 2 and max(len(qt), len(tt)) >= 6:
+            return 0.83
+    return difflib.SequenceMatcher(None, qt, tt).ratio()
+
+
+def _bigram_bitmask(text: str) -> int:
+    """128-bit Bloom bitmask of consecutive 2-char bigrams for nanosecond-speed fuzzy pruning."""
+    n = len(text)
+    if n < 2:
+        return 0
+    mask = 0
+    for i in range(n - 1):
+        code = ((ord(text[i]) * 33) ^ ord(text[i + 1])) & 127
+        mask |= 1 << code
+    return mask
+
+
+def _alnum_bitmask(text: str) -> int:
+    mask = 0
+    for ch in text:
+        o = ord(ch)
+        if 97 <= o <= 122:
+            mask |= 1 << (o - 97)
+        elif 48 <= o <= 57:
+            mask |= 1 << (26 + o - 48)
+    return mask
+
+
+def prepare_query_profile(
+    query: str,
+) -> tuple[str, str, tuple[str, ...], frozenset[str], int, int]:
+    """Precompute normalized form, compact form, tokens, trigrams, char mask, and bigram mask once per query."""
+    q = normalize_app_token(query)
+    if not q:
+        return "", "", (), frozenset(), 0, 0
+    q_compact = q.replace(" ", "")
+    q_tokens = tuple(q.split())
+    q_tri = frozenset(_char_trigrams(q_compact))
+    return q, q_compact, q_tokens, q_tri, _alnum_bitmask(q_compact), _bigram_bitmask(q_compact)
+
+
+def score_similarity_fast(
+    q_profile: tuple[str, str, tuple[str, ...], frozenset[str], int, int],
+    t_norm: str,
+    t_compact: str,
+    t_tokens: tuple[str, ...],
+    t_mask: int,
+    t_bi_mask: int = 0,
+    *,
+    min_score: float = 0.0,
+) -> float:
+    """Fast equivalent of score_similarity() using pre-normalized target data and char+bigram pruning."""
+    q, q_compact, q_tokens, q_tri, q_mask, q_bi_mask = q_profile
+    if not q or not t_norm:
+        return 0.0
+    if q == t_norm:
+        return 1.0
+    if q_compact == t_compact:
+        return 0.97
+
+    if len(q_tokens) == 1 and len(t_tokens) >= 2:
+        acronym = "".join(tok[0] for tok in t_tokens if tok)
+        if q_compact == acronym and len(acronym) >= 2:
+            return 0.90
+
+    if all(qt in t_tokens for qt in q_tokens):
+        return round(0.88 + 0.09 * (len(q_tokens) / max(1, len(t_tokens))), 4)
+
+    if len(q_compact) >= 3 and all(any(tt.startswith(qt) for tt in t_tokens) for qt in q_tokens):
+        avg_ratio = sum(
+            max((len(qt) / len(tt) for tt in t_tokens if tt.startswith(qt)), default=0.0)
+            for qt in q_tokens
+        ) / len(q_tokens)
+        return round(0.76 + 0.14 * avg_ratio, 4)
+
+    if len(q_compact) >= 3 and q_compact in t_compact:
+        return round(0.72 + 0.16 * (len(q_compact) / len(t_compact)), 4)
+
+    # Fast nanosecond bitmask rejection (character overlap + 128-bit bigram overlap)
+    if min_score >= 0.50:
+        if q_mask and t_mask:
+            q_bits = q_mask.bit_count()
+            if q_bits >= 4 and (q_mask & t_mask).bit_count() * 2 < q_bits:
+                return 0.0
+        if q_bi_mask and t_bi_mask:
+            q_bi_bits = q_bi_mask.bit_count()
+            if q_bi_bits >= 4 and (q_bi_mask & t_bi_mask).bit_count() * 100 < q_bi_bits * 35:
+                return 0.0
+
+    typo_boost = 0.0
+    if len(q_compact) >= 4 and len(t_compact) >= 4 and abs(len(q_compact) - len(t_compact)) <= 2:
+        full_dist = _damerau_levenshtein_bounded(q_compact, t_compact, max_dist=2)
+        if full_dist == 1:
+            typo_boost = max(typo_boost, 0.91)
+        elif full_dist == 2 and max(len(q_compact), len(t_compact)) >= 7:
+            typo_boost = max(typo_boost, 0.84)
+
+    if len(q_tokens) >= 2 and t_tokens:
+        per_tok_scores = [max(_token_fuzzy_score(qt, tt) for tt in t_tokens) for qt in q_tokens]
+        min_tok = min(per_tok_scores)
+        avg_tok = sum(per_tok_scores) / len(per_tok_scores)
+        if min_tok >= 0.70 and avg_tok >= 0.81:
+            coverage = min(1.0, len(q_tokens) / max(1, len(t_tokens)))
+            typo_boost = max(typo_boost, round(min(0.94, avg_tok * (0.87 + 0.09 * coverage)), 4))
+
+    if len(q_tokens) == 1 and len(q_compact) >= 5 and t_tokens:
+        for tt in t_tokens:
+            if len(tt) >= 4 and abs(len(q_compact) - len(tt)) <= 1:
+                if _damerau_levenshtein_bounded(q_compact, tt, max_dist=1) == 1:
+                    typo_boost = max(typo_boost, 0.84)
+                    break
+
+    if typo_boost >= min_score and min_score > 0.0 and typo_boost >= 0.84:
+        return typo_boost
+
+    seq_full = difflib.SequenceMatcher(None, q_compact, t_compact).ratio()
+    seq_tok = max(
+        (
+            difflib.SequenceMatcher(None, q_compact, tt).ratio()
+            for tt in t_tokens
+            if 2 * min(len(q_compact), len(tt)) >= 0.50 * (len(q_compact) + len(tt))
+        ),
+        default=0.0,
+    )
+    seq_best = max(seq_full, seq_tok * 0.96)
+
+    if min_score > 0.0 and typo_boost < min_score and (0.65 * seq_best + 0.35) < min_score:
+        return round(0.65 * seq_best, 4)
+
+    t_tri = _char_trigrams(t_compact)
+    tri_jaccard = len(q_tri & t_tri) / max(1, len(q_tri | t_tri))
+    tok_tri_best = max(
+        (
+            len(q_tri & _char_trigrams(tt)) / max(1, len(q_tri | _char_trigrams(tt)))
+            for tt in t_tokens
+        ),
+        default=0.0,
+    )
+    tri_best = max(tri_jaccard, tok_tri_best * 0.95)
+    blended = round(0.65 * seq_best + 0.35 * tri_best, 4)
+    return max(blended, typo_boost)
+
+
 def score_similarity(query: str, target: str) -> float:
-    """Multi-signal similarity scorer (exact, token, acronym, prefix, trigram, SequenceMatcher)."""
+    """Multi-signal similarity scorer (exact, token, acronym, prefix, typo-tolerant alignment, trigram, SequenceMatcher)."""
     q = normalize_app_token(query)
     t = normalize_app_token(target)
     if not q or not t:
@@ -248,6 +437,34 @@ def score_similarity(query: str, target: str) -> float:
         ratio = len(q_compact) / len(t_compact)
         return round(0.72 + 0.16 * ratio, 4)
 
+    typo_boost = 0.0
+
+    # Compact whole-string Damerau-Levenshtein boost for minor 1-2 char typos ("dlpractcal"->"dlpractical")
+    if len(q_compact) >= 4 and len(t_compact) >= 4:
+        full_dist = _damerau_levenshtein_bounded(q_compact, t_compact, max_dist=2)
+        if full_dist == 1:
+            typo_boost = max(typo_boost, 0.91)
+        elif full_dist == 2 and max(len(q_compact), len(t_compact)) >= 7:
+            typo_boost = max(typo_boost, 0.84)
+
+    # Per-token fuzzy alignment for multi-word queries ("dl practcal", "eshan ppts", "ishan ppts", "fe semnar")
+    if len(q_tokens) >= 2 and t_tokens:
+        per_tok_scores = [max(_token_fuzzy_score(qt, tt) for tt in t_tokens) for qt in q_tokens]
+        min_tok = min(per_tok_scores)
+        avg_tok = sum(per_tok_scores) / len(per_tok_scores)
+        if min_tok >= 0.70 and avg_tok >= 0.81:
+            coverage = min(1.0, len(q_tokens) / max(1, len(t_tokens)))
+            typo_boost = max(typo_boost, round(min(0.94, avg_tok * (0.87 + 0.09 * coverage)), 4))
+
+    # Single-token 1-char typo against a target token (e.g. "resme" -> "Quarterly_Resume_2026")
+    if len(q_tokens) == 1 and len(q_compact) >= 5 and t_tokens:
+        best_tok_dist = min(
+            (_damerau_levenshtein_bounded(q_compact, tt, max_dist=1) for tt in t_tokens if len(tt) >= 4),
+            default=2,
+        )
+        if best_tok_dist == 1:
+            typo_boost = max(typo_boost, 0.84)
+
     # Blend SequenceMatcher + character-trigram Jaccard for typo tolerance ("spotfy", "discrod", "brve")
     seq_full = difflib.SequenceMatcher(None, q_compact, t_compact).ratio()
     seq_tok = max(
@@ -267,7 +484,8 @@ def score_similarity(query: str, target: str) -> float:
         default=0.0,
     )
     tri_best = max(tri_jaccard, tok_tri_best * 0.95)
-    return round(0.65 * seq_best + 0.35 * tri_best, 4)
+    blended = round(0.65 * seq_best + 0.35 * tri_best, 4)
+    return max(blended, typo_boost)
 
 
 class AppEntry(BaseModel):

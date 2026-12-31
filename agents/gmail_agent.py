@@ -60,6 +60,7 @@ class GmailAgent(BaseAgent):
                 "gmail_test",
                 "gmail_disconnect",
                 "gmail_list",
+                "gmail_latest",
                 "gmail_search",
                 "gmail_read",
                 "gmail_summarize",
@@ -92,6 +93,9 @@ class GmailAgent(BaseAgent):
             if intent == "gmail_list":
                 max_res = int(ctx.get("max_results") or self._max_results_default)
                 return self._handle_list(max_results=max_res, query="")
+            if intent == "gmail_latest":
+                max_res = int(ctx.get("max_results") or 5)
+                return self._handle_latest(max_results=max_res)
             if intent == "gmail_search":
                 q = str(ctx.get("query") or "").strip()
                 if not q:
@@ -301,6 +305,75 @@ class GmailAgent(BaseAgent):
                 "gmail_query": query,
                 "gmail_messages": [m.model_dump() for m in emails],
             },
+        )
+
+    def _handle_latest(self, *, max_results: int = 5) -> AgentResponse:
+        """Fetch recent Gmail messages AND hydrate the newest email so Sidekick reads it immediately."""
+        emails, refreshed = self._gmail.list_recent_emails(max_results=max(1, min(10, max_results)), query="")
+        self._last_messages = list(emails)
+        self._audit.record(
+            action_type="gmail_latest",
+            target_path="gmail:messages:latest",
+            risk_tier=RiskTier.TIER_0_READ_ONLY.value,
+            decision="auto_allowed",
+            outcome=f"{len(emails)}_messages",
+            agent_id=self.manifest.agent_id,
+        )
+        if not emails:
+            return AgentResponse(
+                message="Your connected Gmail inbox currently has no recent messages.",
+                agent_id=self.manifest.agent_id,
+                trace=["Gmail API: 0 recent messages"],
+                ok=True,
+                metadata={"gmail_connected": True, "gmail_messages": []},
+            )
+
+        newest = emails[0]
+        detail: GmailEmailDetail | None = None
+        try:
+            detail, _ = self._gmail.read_email(newest.message_id)
+        except Exception:
+            detail = None
+
+        raw_preview = ((detail.body_text if detail else newest.snippet) or newest.snippet or "").strip()
+        # Strip zero-width invisible HTML email preheader spacer chars (U+034F, U+2007, U+FEFF, U+200B..U+200D)
+        import re as _re
+
+        body_preview = _re.sub(r"[\u034f\u200b-\u200f\u2007\ufeff\u00ad]+", " ", raw_preview)
+        body_preview = _re.sub(r"[ \t]{2,}", " ", body_preview).strip()
+        if len(body_preview) > 700:
+            body_preview = body_preview[:697].rsplit(" ", 1)[0] + "..."
+
+        lines = [
+            f"**Latest Gmail Message:** **{newest.subject}**",
+            f"• **From:** {newest.sender}",
+            f"• **Date:** {newest.date or 'recent'}",
+        ]
+        if body_preview:
+            lines.append(f"\n{body_preview}")
+
+        if len(emails) > 1:
+            lines.append(f"\n**Also Recent ({len(emails) - 1} more):**")
+            for idx, em in enumerate(emails[1:5], start=2):
+                lines.append(f"{idx}. **{em.subject}** — {em.sender} *({em.date or 'recent'})*")
+
+        meta: dict[str, Any] = {
+            "gmail_connected": True,
+            "gmail_query": "",
+            "gmail_messages": [m.model_dump() for m in emails],
+        }
+        if detail is not None:
+            meta["gmail_message"] = detail.model_dump()
+
+        return AgentResponse(
+            message="\n".join(lines),
+            agent_id=self.manifest.agent_id,
+            trace=[
+                f"Gmail API: Loaded latest email + {len(emails)} recent message(s)"
+                + (" (token refreshed)" if refreshed else "")
+            ],
+            ok=True,
+            metadata=meta,
         )
 
     def _handle_read(self, message_id: str) -> AgentResponse:

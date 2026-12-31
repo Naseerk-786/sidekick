@@ -625,9 +625,30 @@ class AppActionRegistry:
 
     @staticmethod
     def resolve_special_folder(query: str) -> str | None:
-        """Resolve friendly OS user folder names like 'downloads', 'desktop', 'documents'."""
+        """Resolve friendly OS user folder names like 'downloads', 'desktop', 'documents', 'onedrive'."""
         norm = normalize_app_token(query)
         norm = re.sub(r"^(?:my|the)\s+", "", norm).strip()
+        try:
+            from agents.pc_search import discover_windows_shell_folders
+
+            shell_map = discover_windows_shell_folders()
+            alias_to_key = {
+                "desktop": "desktop",
+                "documents": "documents",
+                "docs": "documents",
+                "downloads": "downloads",
+                "download": "downloads",
+                "pictures": "pictures",
+                "photos": "pictures",
+                "videos": "videos",
+                "music": "music",
+                "onedrive": "onedrive",
+                "one drive": "onedrive",
+            }
+            if norm in alias_to_key and alias_to_key[norm] in shell_map:
+                return str(shell_map[alias_to_key[norm]])
+        except Exception:
+            pass
         spec = SPECIAL_USER_FOLDERS.get(norm)
         if not spec:
             return None

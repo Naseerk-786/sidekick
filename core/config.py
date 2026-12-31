@@ -53,6 +53,8 @@ class UIConfig(BaseModel):
     auto_collapse: bool = True
     auto_hide_after_action: bool = True
     compact_toolbars: bool = False
+    show_status_strip: bool = False
+    show_bubble_debug_badges: bool = False
     default_mode: RoutingMode = RoutingMode.AUTO
     default_interaction_mode: str = "text"
     ensure_mic_on_launch: bool = True
@@ -109,6 +111,7 @@ class Part3VisualConfig(BaseModel):
     watch_interval_sec: float = Field(default=2.5, ge=0.5, le=60.0)
     max_edge_px: int = Field(default=1280, ge=320, le=3840)
     clipboard_poll_interval_sec: float = Field(default=1.5, ge=0.4, le=30.0)
+    clipboard_auto_trigger: bool = False
 
 
 class Part4VoiceAfkConfig(BaseModel):
@@ -124,6 +127,9 @@ class Part4VoiceAfkConfig(BaseModel):
     wake_word_phrase: str = "hey sidekick"
     wake_word_threshold: float = Field(default=0.55, ge=0.05, le=0.99)
     voice_reply_enabled: bool = True
+    gemini_live_enabled: bool = True
+    gemini_live_model: str = "models/gemini-live-1"
+    gemini_live_voice: str = "Fola"
     webhook_enabled: bool = True
     webhook_host: str = "127.0.0.1"
     webhook_port: int = Field(default=8765, ge=1024, le=65535)
@@ -152,6 +158,33 @@ class GmailConfig(BaseModel):
         cleaned = [s.strip() for s in value if isinstance(s, str) and s.strip()]
         if not cleaned or any(s not in allowed for s in cleaned):
             raise ValueError("Only https://www.googleapis.com/auth/gmail.readonly scope is permitted.")
+        return cleaned
+
+
+class GDriveConfig(BaseModel):
+    """Configuration contract for Desktop OAuth Google Drive integration."""
+
+    credentials_path: str = "%LOCALAPPDATA%\\Sidekick\\secrets\\credentials.json"
+    fallback_credentials_dir: str = "%LOCALAPPDATA%\\Sidekick\\credentials"
+    scopes: list[str] = Field(
+        default_factory=lambda: ["https://www.googleapis.com/auth/drive"]
+    )
+    keyring_service: str = "Sidekick.GDrive"
+    keyring_account: str = "oauth_token_drive"
+    download_dir: str = "D:\\Sidekick Downloads\\Drive"
+    max_results_default: int = Field(default=15, ge=1, le=50)
+
+    @field_validator("scopes")
+    @classmethod
+    def _validate_drive_scopes(cls, value: list[str]) -> list[str]:
+        allowed = {
+            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive.readonly",
+        }
+        cleaned = [s.strip() for s in value if isinstance(s, str) and s.strip()]
+        if not cleaned or any(s not in allowed for s in cleaned):
+            raise ValueError("Invalid Google Drive OAuth scope configured.")
         return cleaned
 
 
@@ -193,6 +226,7 @@ class EnabledPluginsConfig(BaseModel):
             "research": False,
             "afk_digest": False,
             "gmail": False,
+            "gdrive": False,
             "github": False,
             "filesystem": False,
         }
@@ -227,6 +261,7 @@ class SidekickConfig(BaseModel):
     part3_visual: Part3VisualConfig = Field(default_factory=Part3VisualConfig)
     part4_voice_afk: Part4VoiceAfkConfig = Field(default_factory=Part4VoiceAfkConfig)
     gmail: GmailConfig = Field(default_factory=GmailConfig)
+    gdrive: GDriveConfig = Field(default_factory=GDriveConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     filesystem: FileSystemConfig = Field(default_factory=FileSystemConfig)
     enabled_plugins: EnabledPluginsConfig = Field(default_factory=EnabledPluginsConfig)

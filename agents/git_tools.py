@@ -48,18 +48,20 @@ class GitToolsAgent(BaseAgent):
         if args[0] == "branch" and args != ["branch", "--show-current"]:
             return False, "Only 'git branch --show-current' is permitted."
 
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        from core.subprocess_utils import hidden_subprocess_kwargs
+
         try:
             proc = subprocess.run(
                 ["git", *args],
                 cwd=str(repo),
                 shell=False,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=5,
-                creationflags=creation_flags,
+                **hidden_subprocess_kwargs(),
             )
             if proc.returncode != 0:
                 return False, (proc.stderr or proc.stdout or "Git command failed").rstrip()
